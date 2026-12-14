@@ -416,6 +416,8 @@ def test_write_tools_only_exist_when_configured() -> None:
     assert names == {
         "prepare_shipment_status_update",
         "prepare_shipment_creation",
+        "prepare_shipments_from_upload",
+        "get_field_options",
         "confirm_shipment_action",
     }
     for t in create_shipment_action_tools(DeliverandoAPIService(make_settings())):
@@ -472,7 +474,10 @@ async def test_agent_cannot_prepare_and_confirm_in_one_reply() -> None:
         )
         first = await agent.invoke("Mark 734407 delivered", "conv-1", "secret")
         assert "/status-update" not in fake.paths()
+        assert agent.awaits_confirmation("conv-1", "secret")
+        assert not agent.awaits_confirmation("conv-1", "other-user")
         second = await agent.invoke("yes", "conv-1", "secret")
+        assert not agent.awaits_confirmation("conv-1", "secret")
     finally:
         await api.close()
 

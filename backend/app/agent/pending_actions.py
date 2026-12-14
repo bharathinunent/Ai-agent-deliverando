@@ -50,6 +50,27 @@ class PendingActionStore:
             return None
         return action
 
+    def prepared_in_turn(self, thread_id: str, turn_id: str) -> bool:
+        """True when this turn of the conversation left an action awaiting a yes/no."""
+        return self.prepared_in(thread_id, turn_id) is not None
+
+    def prepared_in(self, thread_id: str, turn_id: str) -> str | None:
+        """Confirmation id of the action this turn of the conversation prepared, if any."""
+        self._purge()
+        return next(
+            (
+                key
+                for key, v in self._actions.items()
+                if v.thread_id == thread_id and v.turn_id == turn_id
+            ),
+            None,
+        )
+
+    def discard(self, thread_id: str) -> None:
+        """Drop every action waiting in this conversation (the user declined)."""
+        for key in [k for k, v in self._actions.items() if v.thread_id == thread_id]:
+            del self._actions[key]
+
     def pop(self, confirmation_id: str, thread_id: str) -> PendingAction | None:
         action = self.get(confirmation_id, thread_id)
         if action is not None:

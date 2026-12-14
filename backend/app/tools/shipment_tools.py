@@ -14,6 +14,7 @@ from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.agent.context import AgentRuntimeContext
+from app.agent.display import read_block
 from app.services.deliverando_api import (
     DeliverandoAPIError,
     DeliverandoAPIService,
@@ -362,6 +363,16 @@ class _MissingParameter(Exception):
         self.name = name
 
 
+def _shown(
+    tool_name: str, result: dict[str, Any], context: AgentRuntimeContext
+) -> dict[str, Any]:
+    """Record the result as a card or table for the answer; return it unchanged."""
+    block = read_block(tool_name, result)
+    if block is not None:
+        context.display.add(context.thread_id, context.turn_id, block)
+    return result
+
+
 def create_shipment_tools(api: DeliverandoAPIService) -> list[BaseTool]:
     """Build the agent tools, injecting auth only through graph runtime context."""
     shipment_tools = ShipmentTools(api)
@@ -371,14 +382,22 @@ def create_shipment_tools(api: DeliverandoAPIService) -> list[BaseTool]:
         shipment_id: str, runtime: ToolRuntime[AgentRuntimeContext]
     ) -> dict[str, Any]:
         """Get the current status of one shipment by its numeric shipment number."""
-        return await shipment_tools.get_shipment_status(shipment_id, runtime.context)
+        return _shown(
+            "get_shipment_status",
+            await shipment_tools.get_shipment_status(shipment_id, runtime.context),
+            runtime.context,
+        )
 
     @tool(args_schema=ShipmentIdInput)
     async def get_shipment_details(
         shipment_id: str, runtime: ToolRuntime[AgentRuntimeContext]
     ) -> dict[str, Any]:
         """Get full details (recipient, address, packages, dates) of one shipment."""
-        return await shipment_tools.get_shipment_details(shipment_id, runtime.context)
+        return _shown(
+            "get_shipment_details",
+            await shipment_tools.get_shipment_details(shipment_id, runtime.context),
+            runtime.context,
+        )
 
     @tool(args_schema=ShipmentListInput)
     async def get_shipment_list(
@@ -403,15 +422,23 @@ def create_shipment_tools(api: DeliverandoAPIService) -> list[BaseTool]:
             page=page,
             page_size=page_size,
         )
-        return await shipment_tools.get_shipment_list(filters, runtime.context)
+        return _shown(
+            "get_shipment_list",
+            await shipment_tools.get_shipment_list(filters, runtime.context),
+            runtime.context,
+        )
 
     @tool(args_schema=ShipmentIdInput)
     async def get_shipment_tracking_history(
         shipment_id: str, runtime: ToolRuntime[AgentRuntimeContext]
     ) -> dict[str, Any]:
         """Get the status-change history of one shipment by its shipment number."""
-        return await shipment_tools.get_shipment_tracking_history(
-            shipment_id, runtime.context
+        return _shown(
+            "get_shipment_tracking_history",
+            await shipment_tools.get_shipment_tracking_history(
+                shipment_id, runtime.context
+            ),
+            runtime.context,
         )
 
     @tool(args_schema=LatestShipmentsInput)
@@ -419,7 +446,11 @@ def create_shipment_tools(api: DeliverandoAPIService) -> list[BaseTool]:
         runtime: ToolRuntime[AgentRuntimeContext], limit: int = 10
     ) -> dict[str, Any]:
         """Get the most recently created shipments, newest first."""
-        return await shipment_tools.get_latest_shipments(limit, runtime.context)
+        return _shown(
+            "get_latest_shipments",
+            await shipment_tools.get_latest_shipments(limit, runtime.context),
+            runtime.context,
+        )
 
     return [
         get_shipment_status,

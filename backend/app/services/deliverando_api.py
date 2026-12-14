@@ -32,6 +32,9 @@ class EndpointName(str, Enum):
     PACKAGE_TYPES = "package_types"
     PACKAGE_TYPE = "package_type"
     GEOCODE_ADDRESS = "geocode_address"
+    SHIPMENT_TYPES = "shipment_types"
+    SHIPPERS_BY_TYPE = "shippers_by_type"
+    OPERATIONAL_PARAMS = "operational_params"
     SHIPMENT_CREATE = "shipment_create"
     SHIPMENT_STATUS_UPDATE = "shipment_status_update"
 
@@ -340,6 +343,9 @@ class DeliverandoAPIService:
             EndpointName.PACKAGE_TYPES: self._settings.package_types_path,
             EndpointName.PACKAGE_TYPE: self._settings.package_type_path,
             EndpointName.GEOCODE_ADDRESS: self._settings.geocode_path,
+            EndpointName.SHIPMENT_TYPES: self._settings.shipment_types_path,
+            EndpointName.SHIPPERS_BY_TYPE: self._settings.shippers_by_type_path,
+            EndpointName.OPERATIONAL_PARAMS: self._settings.operational_params_path,
             EndpointName.SHIPMENT_CREATE: self._settings.shipment_create_path,
             EndpointName.SHIPMENT_STATUS_UPDATE: (
                 self._settings.shipment_status_update_path

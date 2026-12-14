@@ -3,7 +3,10 @@
 from dataclasses import dataclass, field
 import hashlib
 
+from app.agent.display import DisplayStore
 from app.agent.pending_actions import PendingActionStore
+from app.agent.suggestions import SuggestionStore
+from app.agent.uploads import UploadStore
 from app.services.deliverando_api import DeliverandoAPIService
 
 
@@ -16,6 +19,9 @@ class AgentRuntimeContext:
     thread_id: str = ""
     turn_id: str = ""
     pending_actions: PendingActionStore = field(default_factory=PendingActionStore)
+    uploads: UploadStore = field(default_factory=UploadStore)
+    suggestions: SuggestionStore = field(default_factory=SuggestionStore)
+    display: DisplayStore = field(default_factory=DisplayStore)
 
     @property
     def user_scope(self) -> str:

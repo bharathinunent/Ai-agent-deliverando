@@ -124,7 +124,7 @@ def test_chat_token_is_checked_and_response_is_consistent() -> None:
     with TestClient(app) as client:
 
         async def fake_invoke(
-            message: str, conversation_id: str, access_token: str
+            message: str, conversation_id: str, access_token: str, *, choice: Any = None
         ) -> str:
             assert message == "Status of DN12345?"
             assert conversation_id == "conversation-1"
@@ -144,6 +144,7 @@ def test_chat_token_is_checked_and_response_is_consistent() -> None:
     assert response.json() == {
         "conversation_id": "conversation-1",
         "answer": "Shipment status is available.",
+        "requires_confirmation": False,
     }
     assert requests[0].method == "GET"
     assert requests[0].url.path == "/validate-token"
@@ -174,7 +175,7 @@ def test_chat_skips_remote_validation_when_validation_path_is_unconfigured() -> 
     with TestClient(app) as client:
 
         async def fake_invoke(
-            message: str, conversation_id: str, access_token: str
+            message: str, conversation_id: str, access_token: str, *, choice: Any = None
         ) -> str:
             assert access_token == "token"
             return "ok"

@@ -1,11 +1,17 @@
 """Validated request and response models for chat endpoints."""
 
+from typing import Any, Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     conversation_id: str = Field(min_length=1, max_length=128)
+    # Set when the user pressed the Confirm or Cancel button under a prepared
+    # action (message is then the button's text). Confirm skips the model's
+    # decision step, so the change is sent sooner.
+    choice: Literal["confirm", "cancel"] | None = None
 
     @field_validator("message", "conversation_id")
     @classmethod
@@ -16,9 +22,61 @@ class ChatRequest(BaseModel):
         return value
 
 
+class SuggestedOptionModel(BaseModel):
+    value: str
+    """Sent as the user's message when picked."""
+    label: str
+
+
+class SuggestionsModel(BaseModel):
+    """Values the answer asks the user to choose from, shown as buttons."""
+
+    field: str
+    options: list[SuggestedOptionModel]
+
+
+Scalar = str | int | float | bool | None
+
+
+class DisplayFieldModel(BaseModel):
+    key: str
+    """A fixed name the web app translates, e.g. "customerOrder"."""
+    value: Scalar
+
+
+class DisplayEventModel(BaseModel):
+    status: Scalar = None
+    time: Scalar = None
+    fields: list[DisplayFieldModel] = []
+
+
+class DisplayBlockModel(BaseModel):
+    """Shipment data behind the answer, shown as a card, table or timeline.
+
+    See `app.agent.display` for the kinds and what each carries.
+    """
+
+    kind: Literal["shipment", "shipments", "history", "review", "result"]
+    action: str | None = None
+    ok: bool | None = None
+    shipment_id: Scalar = None
+    status: Scalar = None
+    total: int | None = None
+    fields: list[DisplayFieldModel] = []
+    columns: list[str] = []
+    rows: list[dict[str, Scalar]] = []
+    events: list[DisplayEventModel] = []
+    problems: list[dict[str, Any]] = []
+
+
 class ChatResponse(BaseModel):
     conversation_id: str
     answer: str
+    # True when the answer asks the user to confirm a prepared write action,
+    # so the client can offer Confirm / Cancel buttons.
+    requires_confirmation: bool = False
+    suggestions: SuggestionsModel | None = None
+    display: list[DisplayBlockModel] | None = None
 
 
 class LoginRequest(BaseModel):

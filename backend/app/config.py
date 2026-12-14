@@ -46,6 +46,13 @@ class Settings:
     package_types_path: str | None = None
     package_type_path: str | None = None
     geocode_path: str | None = None
+    # Shipment types (Standard, Transfer, Spot, Reverse). Optional: without the
+    # first, the four types are assumed enabled with the web app's fixed ids;
+    # without the second, every shipper is offered for every type; without the
+    # third, the shipper's maximum number of packages is not checked.
+    shipment_types_path: str | None = None
+    shippers_by_type_path: str | None = None
+    operational_params_path: str | None = None
     request_timeout_seconds: float = 15.0
 
     @property
@@ -147,6 +154,13 @@ class Settings:
             package_types_path=_optional(environ, "DELIVERANDO_PACKAGE_TYPES_PATH"),
             package_type_path=_optional(environ, "DELIVERANDO_PACKAGE_TYPE_PATH"),
             geocode_path=_optional(environ, "DELIVERANDO_GEOCODE_PATH"),
+            shipment_types_path=_optional(environ, "DELIVERANDO_SHIPMENT_TYPES_PATH"),
+            shippers_by_type_path=_optional(
+                environ, "DELIVERANDO_SHIPPERS_BY_TYPE_PATH"
+            ),
+            operational_params_path=_optional(
+                environ, "DELIVERANDO_OPERATIONAL_PARAMS_PATH"
+            ),
             request_timeout_seconds=timeout,
         )
 

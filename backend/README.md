@@ -57,6 +57,14 @@ read-only and is told so.
 | `DELIVERANDO_PACKAGE_TYPES_PATH` | Creation | `/api/shipment/shipment-types` |
 | `DELIVERANDO_PACKAGE_TYPE_PATH` | Creation (`?id=`) | `/api/shipment/get-package-types-by-id` |
 | `DELIVERANDO_GEOCODE_PATH` | Creation | `/api/geocode/address` |
+| `DELIVERANDO_SHIPMENT_TYPES_PATH` | Creation: enabled shipment types | `/api/shipment/enabled-shipment-types` |
+| `DELIVERANDO_SHIPPERS_BY_TYPE_PATH` | Creation: shippers allowed for a type (`?shipmentTypeId=`) | `/api/shipper/shipper-info-by-type` |
+| `DELIVERANDO_OPERATIONAL_PARAMS_PATH` | Creation: shipper's `MAX_NUMBER_OF_PACKAGES` (`?shipperId=`) | `/api/operational-params/list-by-hierarchy` |
+
+The last three are optional. Without the first, all four shipment types are
+offered with the web app's ids (Standard 1, Transfer 2, Spot 3, Reverse 4);
+without the second, every shipper from `DELIVERANDO_SHIPPERS_PATH` is offered
+for every type; without the third, the shipper's package limit is not checked.
 
 Every write takes two steps (`app/tools/shipment_actions.py`): a `prepare_*`
 tool checks the input against Deliverando, stores the exact request and returns
@@ -65,6 +73,76 @@ refuses a confirmation made while answering the same user message that prepared
 it, or from another conversation, so the user always sees the summary and has
 to answer before anything changes. Pending actions expire after 15 minutes and
 are kept in memory, so a restart discards them.
+
+#### Speed of a status change
+
+- The shipment, the status list and (when a reason is given) both reason
+  lists are read at the same time, not one after another.
+- The status, cancel-code and failed-delivery-code lists are kept in memory
+  for 10 minutes, separately for each access token, so later changes reuse
+  them. The shipment itself is always read fresh.
+- The chat's Confirm button sends `"choice": "confirm"` with the message
+  (`/api/chat` and `/api/chat/stream`). The backend then runs
+  `confirm_shipment_action` at once for the action prepared in the previous
+  reply, skipping the model call that would only decide that "yes" means
+  yes; the model is asked once, to report the result. All the usual checks
+  still apply (same conversation, later message, action not expired, sent
+  only once). If there is nothing to confirm, the message goes to the model
+  as usual. `"choice": "cancel"` drops the prepared action, so it can no
+  longer be confirmed.
+
+### Shipment types
+
+Creation follows the web app's create page (`buildShipmentPayload` in
+`shipment.component.ts`): the shipment type decides which fields are required
+and how the request is built. The type defaults to Standard and is matched in
+English or Spanish (`Estándar`, `Transferencia`, `Devolución`, ...).
+
+| Type | From | To | Required besides order, package, number of packages, pick-up date |
+| --- | --- | --- | --- |
+| Standard | shipper | entered address | shipper; recipient name, last name, phone; state, zone, address |
+| Transfer | shipper | another shipper | shipper; destination shipper |
+| Spot | entered address | entered address | sender name, last name, phone; origin state, zone, address; recipient and address as Standard |
+| Reverse | entered address | shipper | sender and origin as Spot; destination shipper |
+
+- Shippers are those enabled for the type. Spot sends no `shipperId`; it is
+  filed under the account of the first shipper enabled for Spot, as on the page.
+- Transfer and Reverse take the recipient and delivery address from the
+  destination shipper, which is already geocoded. Spot and Reverse send the
+  sender and pick-up address as `originSender`, geocoded before saving.
+- Only Standard may have a delivery window. The shipper's
+  `MAX_NUMBER_OF_PACKAGES` applies to every type but Spot.
+
+### Creating shipments from a spreadsheet
+
+When creation is enabled, the chat also accepts an Excel (`.xlsx`) or CSV file
+of shipments, one per row:
+
+- `POST /api/chat/upload` (multipart: `file`, `conversation_id`, optional
+  `message`; Bearer token as for `/api/chat`) reads the file and answers like a
+  chat message. The rows stay on the server; the model only learns the file's
+  name, row count and recognised columns, and works with the rows through the
+  `prepare_shipments_from_upload` tool.
+- Every row is checked exactly like a shipment typed into the chat (same
+  validation and Deliverando look-ups, fetched once per file). The summary
+  lists the ready rows and, for each other row, why it cannot be created.
+  Values the user then gives in the chat fill empty cells (or, when asked,
+  replace the file's values), so a one-row file works as a pre-filled form.
+- One confirmation creates all ready rows, four at a time, and the answer
+  reports each created shipment number and each failed row with its reason.
+- `GET /api/chat/shipment-template` downloads a blank template with an
+  Instructions sheet. Headers are matched in English or Spanish, ignoring case
+  and accents (e.g. `Comuna`, `Teléfono`, `N° Orden`), so other exports usually
+  work as they are.
+- A `Shipment type` column lets one file mix types; each row is checked for
+  its own type, and columns a type does not use are left empty (the
+  template's Instructions sheet says which type needs which column).
+
+Limits: 2 MB, 100 shipments per file, first worksheet only; old `.xls` files
+must be saved as `.xlsx`. Uploads are kept in memory for 30 minutes per
+conversation. Refused files return 400 (413 when too large) with
+`detail.code` (`unsupported`, `old_format`, `unreadable`, `no_header`,
+`no_rows`, `too_many_rows`, `too_large`, `creation_disabled`, ...).
 
 Use the actual paths and parameter names from the Deliverando API contract.
 Paths and query parameter mappings are deliberately blank in `.env`; a requested
@@ -104,6 +182,101 @@ Example request:
 
 Send `Authorization: Bearer <access_token>` with the request. The response is
 `{"conversation_id":"...","answer":"..."}`.
+
+### Values in the user's own words
+
+Users can give shipment details in any order and format, in one message or
+several. `app/tools/natural_input.py` converts what they write before
+validation, whether the model passed it on as written or converted it first:
+
+- Dates: ISO, day-first (`24/12`, `24-12-26`), month names in English or
+  Spanish (`24 Dec`, `24 de diciembre`), `today`/`hoy`, `tomorrow`/`mañana`,
+  `pasado mañana`, `in 3 days`, weekdays (`friday`, `el lunes próximo`).
+  Without a year, the next such date is used.
+- Phones: spaces, dashes and brackets are dropped; a 9-digit number starting
+  with 9 gets `+56`, a number with the country code but no `+` gets the `+`.
+- Counts and weights in words (`two boxes`, `dos bultos`, `2,5 kg`, `500 g`);
+  yes/no in either language for the notification flags.
+- A full name (`recipient_name`, `sender_name`, or both names in the first
+  name field) is split into first and last name; a window such as
+  `10am to 3pm` or `entre 10 y 15` (`delivery_window`) into start and end.
+- Shipment types by description (`a return`, `transfer between stores`).
+- Shippers, regions, zones, package types, statuses and reasons also match
+  with extra words (`Región Metropolitana`, `comuna de Providencia`) or a
+  small typo (`Providenca`, `delivred`), as long as one option is clearly
+  closest. A weight picks the package type whose name covers it (`3 kg`
+  matches `Small (0-4 kg)`). The summary to confirm shows what was matched.
+
+### Options to pick from
+
+When the assistant needs a value that must come from a list, the response
+carries the valid options, so the web app can show them as buttons:
+
+```json
+{"conversation_id": "...", "answer": "Which zone?", "requires_confirmation": false,
+ "suggestions": {"field": "zone",
+                 "options": [{"value": "Las Condes", "label": "Las Condes"}, ...]}}
+```
+
+- Options come from a value that did not match (closest spellings first, or
+  only the candidates when several matched), or from the `get_field_options`
+  tool, which the model calls before asking for a value the user has not
+  given (shipment type, shipper, region, zone, package type, number of
+  packages, window hours, status, reason).
+- A request to create a shipment that names no type ("create a shipment",
+  "nuevo envío") is recognised in code (`app/agent/intents.py`): the
+  account's enabled types are offered as buttons and the model is told to ask
+  for the type first, since it decides which details are needed. This does
+  not depend on the model calling a tool. Messages that mention a type or a
+  shipment number (`new status for 734407`) are left alone.
+- `suggestions` is left out when there are none, and while an action awaits
+  confirmation. Only the latest answer's options count; a later successful
+  prepare in the same turn withdraws them.
+- Picking an option sends its `value` as an ordinary chat message. Up to 300
+  options are sent so the web app can filter them as the user types.
+
+### Shipment data as cards and tables
+
+Answers carry a `display` list (left out when empty) with the shipment data
+the reply is based on, built in code from the tools' results
+(`app/agent/display.py`), so what the user sees is exactly what Deliverando
+returned. Each block has a `kind`:
+
+- `shipment`: one shipment (`shipment_id`, `status`, `fields`), from the
+  status or details tools;
+- `shipments`: a list as a table (`columns`, `rows`, `total`);
+- `history`: the status changes as a timeline (`events`);
+- `review`: a prepared change to confirm (`action`, `fields`, and for a file
+  `rows` and `problems`);
+- `result`: what a confirmed change did (`ok`, `fields`, `rows`, `problems`).
+
+Field keys are fixed names (`customerOrder`, `zone`, `newStatus`...) that the
+web app translates. Since the data is shown, the model is told to keep its
+own text to one or two sentences.
+
+### Live status while the assistant works
+
+`POST /api/chat/stream` (JSON body as above) and `POST /api/chat/upload/stream`
+(form fields as `/api/chat/upload`) answer the same way but report each step
+as it happens. The response is `application/x-ndjson`, one JSON object per line:
+
+```text
+{"type": "status", "step": "understanding"}
+{"type": "status", "step": "fetching_details"}
+{"type": "status", "step": "creating_shipments", "done": 12, "total": 40}
+{"type": "status", "step": "preparing_answer"}
+{"type": "answer", "conversation_id": "...", "answer": "...", "requires_confirmation": false}
+```
+
+The last line is either `answer` or `{"type": "error", "message": "..."}`.
+Steps come from the tools the agent actually calls (`app/agent/progress.py`
+maps tool names to steps); bulk creation adds one counted line per shipment.
+The web app translates the step codes. Auth failures and unusable files are
+still refused with a plain 4xx before anything is streamed.
+
+Closing the chat mid-answer does not stop the run: a confirmed action always
+finishes, only its remaining status lines are dropped. Reverse proxies must
+not buffer these responses (the reply sets `X-Accel-Buffering: no` for nginx).
 
 ## Tests
 
