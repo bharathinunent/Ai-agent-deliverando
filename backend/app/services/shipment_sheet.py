@@ -134,7 +134,7 @@ COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("city", "City", "", "", ("ciudad",)),
     ColumnSpec("zip_code", "Zip code", "", "",
                ("zip", "postal code", "postcode", "codigo postal")),
-    ColumnSpec("package_type", "Package type", ALL, "Name or id, e.g. Small",
+    ColumnSpec("package_type", "Package type", ALL, "Weight band or weight, e.g. Between 0 and 4 kg or 3 kg",
                ("package", "package size", "tipo de paquete", "tipo paquete", "paquete",
                 "tamano", "tamano paquete")),
     ColumnSpec("number_of_packages", "Number of packages", ALL, "1 to 6",

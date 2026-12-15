@@ -83,8 +83,10 @@ _CREATE_HINT = """\
    - Reverse: from an address back to a shipper. Needs the sender and pick-up
      address as for Spot, and destination_shipper (who receives it); do not
      ask for a recipient or delivery address.
-   Every type also needs: customer order number, package type, number of
-   packages (1 to 6) and pick-up date. Phones are in international format,
+   Every type also needs: customer order number, total shipment weight
+   (package_type: Between 0 and 4 kg, Between 4 and 9 kg, Between 9 and 15
+   kg, Between 15 and 20 kg, or Custom with its weight), number of packages
+   (1 to 6) and pick-up date. Phones are in international format,
    e.g. +56912345678. Optional: emails, companies, address line 2, city, zip
    code, pick-up instructions, customer references, delivery instructions, and
    whether to notify the recipient by email or phone. If the user has not said
@@ -101,6 +103,12 @@ _CREATE_HINT = """\
    relative date yourself), phones without the country code, counts in words
    ("two boxes"), weights ("2,5 kg"), a full name in recipient_name or
    sender_name, and a window such as "10am to 3pm" in delivery_window.
+   When a tool answers with invalid_fields, a value the user gave is wrong
+   (e.g. a phone number that is too short, an email without @, a date in the
+   past, 9 packages). Say plainly which value is wrong and why, using the
+   problem text, e.g. "The recipient phone 5134343 is not valid: give it
+   with the country code, e.g. +56912345678." Ask again for those values
+   only; never invent or fix them yourself, and keep the rest.
    Do not ask them to confirm or repeat values they already stated (the
    summary in step 3 is where they check everything). Do not ask the user for
    exact names of the shippers, states, zones or package type: pass what they

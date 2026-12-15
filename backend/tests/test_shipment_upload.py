@@ -203,7 +203,7 @@ async def test_bulk_prepares_ready_rows_and_explains_the_others() -> None:
     problems = {p["row"]: p for p in summary["problems"]}
     assert "Unknown zone 'Atlantis'" in problems[3]["error"]
     assert "Providencia" in problems[3]["options"]
-    assert problems[4]["error"] == "A Standard shipment needs: Recipient phone"
+    assert problems[4]["error"] == "A Standard shipment needs: Recipient phone."
     assert problems[5]["error"] == "Customer order A1 repeats row 2."
     assert "note" in summary
     assert harness.saved() == []
@@ -231,7 +231,7 @@ async def test_values_given_in_chat_complete_and_correct_a_one_row_file() -> Non
     assert shipment["phone"] == "+56955554444"
     # fill_missing only fills empty cells; override replaces the file's value.
     assert shipment["zone"] == "Providencia"
-    assert shipment["packages"] == "3 x Small"
+    assert shipment["packages"] == "3 x Between 0 and 4 kg"
 
 
 @pytest.mark.asyncio

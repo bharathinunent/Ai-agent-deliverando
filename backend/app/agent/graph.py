@@ -15,6 +15,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.context import AgentRuntimeContext
 from app.agent.display import Block, DisplayStore
+from app.agent.input_check import InputCheckMiddleware
 from app.agent.intents import needs_shipment_type
 from app.agent.pending_actions import PendingActionStore
 from app.agent.progress import TOOL_STEPS, Progress, Reply, Step
@@ -60,6 +61,7 @@ class ShipmentAgent:
                 can_create=settings.shipment_create_enabled,
             ),
             context_schema=AgentRuntimeContext,
+            middleware=[InputCheckMiddleware()],
             checkpointer=InMemorySaver(),
         )
         self._deliverando_api = deliverando_api

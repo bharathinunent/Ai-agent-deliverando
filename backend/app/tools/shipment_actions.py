@@ -68,6 +68,7 @@ from app.tools.natural_input import (
     weight_in_text,
     weight_range,
 )
+from app.tools.input_errors import validation_summary
 from app.tools.shipment_tools import ShipmentIdInput, _default_list_body
 
 STATUS_UPDATE = "update_shipment_status"
@@ -83,6 +84,20 @@ _MAX_REPORTED_RESULTS = 50
 HIDDEN_STATUS_IDS = {11}
 FAILED_STATUS_ID = 7
 CUSTOM_PACKAGE_TYPE_ID = 5
+CUSTOM_PACKAGE_LABEL = "Custom"
+# The web page's "Total Shipment Weight" picker (shipment.component.ts
+# weightList): each option's value is the packageType id sent to the API,
+# so the options shown in chat are these, not the shipment-types names.
+PACKAGE_WEIGHT_BANDS: tuple[tuple[int, str, float, float], ...] = (
+    (4, "Between 0 and 4 kg", 0.0, 4.0),
+    (9, "Between 4 and 9 kg", 4.0, 9.0),
+    (15, "Between 9 and 15 kg", 9.0, 15.0),
+    (20, "Between 15 and 20 kg", 15.0, 20.0),
+)
+PACKAGE_OPTION_LABELS: dict[int, str] = {
+    **{band_id: label for band_id, label, _, _ in PACKAGE_WEIGHT_BANDS},
+    CUSTOM_PACKAGE_TYPE_ID: CUSTOM_PACKAGE_LABEL,
+}
 GEOCODE_OK = "OK"
 GEOCODE_PARTIAL = "PARTIALLY_NORMALIZED"
 DELIVERY_START_TIMES = tuple(f"{hour}:00" for hour in range(10, 17))
@@ -359,8 +374,10 @@ class CreateShipmentInput(BaseModel):
     package_type: str = Field(
         min_length=1, max_length=100,
         description=(
-            "Package type name or id, or the user's description of it, e.g. "
-            "'small' or a weight such as '3 kg'."
+            "Total shipment weight, as on the web page: 'Between 0 and 4 kg', "
+            "'Between 4 and 9 kg', 'Between 9 and 15 kg', 'Between 15 and "
+            "20 kg' or 'Custom' (then custom_weight_kg), or a weight such as "
+            "'3 kg'."
         ),
     )
     number_of_packages: int = Field(
@@ -798,16 +815,7 @@ def _not_resolved(
 
 def _validation_message(exc: ValidationError) -> str:
     """One readable line, naming columns as the template does."""
-    parts = []
-    for error in exc.errors():
-        loc = error.get("loc") or ()
-        label = _FIELD_LABELS.get(str(loc[0]), str(loc[0])) if loc else ""
-        if error.get("type") == "missing":
-            parts.append(f"{label} is missing")
-            continue
-        message = str(error.get("msg", "")).removeprefix("Value error, ")
-        parts.append(f"{label}: {message}" if label else message)
-    return "; ".join(parts)
+    return validation_summary(exc)
 
 
 def _row_problem(row: int, failure: dict[str, Any]) -> dict[str, Any]:
@@ -969,6 +977,27 @@ def _package_for_weight(
         if band is not None and band[0] <= weight <= band[1]:
             fitting.append(package)
     return fitting[0] if len(fitting) == 1 else None
+
+
+def _package_option(wanted: str) -> tuple[int, float | None] | None:
+    """The web page's weight option for what the user said, as (id, custom kg).
+
+    Takes an option label ("Between 4 and 9 kg"), its id ("9"), "custom", or
+    a weight ("7 kg"); a weight over the last band becomes Custom with it.
+    """
+    folded = _fold(wanted)
+    for band_id, label in PACKAGE_OPTION_LABELS.items():
+        if folded in {_fold(label), str(band_id)}:
+            return band_id, None
+    if folded in {"personalizar", "personalizado"}:
+        return CUSTOM_PACKAGE_TYPE_ID, None
+    weight = weight_in_text(wanted)
+    if weight is None or weight <= 0:
+        return None
+    for band_id, _, low, high in PACKAGE_WEIGHT_BANDS:
+        if low < weight <= high:
+            return band_id, None
+    return CUSTOM_PACKAGE_TYPE_ID, weight
 
 
 def _first_set(source: dict[str, Any], *keys: str) -> Any:
@@ -1256,28 +1285,43 @@ class ShipmentActionTools:
             if isinstance(origin, dict):
                 return origin
 
+        # First the web page's weight options, whose value is the packageType
+        # id; then, for older input, the shipment-types names ("Pequeño").
+        custom_weight_kg = request.custom_weight_kg
         package_types = lookups.package_types
-        if request.package_type.isdigit():
+        option = _package_option(request.package_type)
+        candidates: list[dict[str, Any]] = []
+        package: dict[str, Any] | None
+        if option is not None:
+            package_id, weight_given = option
+            if custom_weight_kg is None:
+                custom_weight_kg = weight_given
+            package = {"id": package_id}
+        elif request.package_type.isdigit():
             package = next(
                 (p for p in package_types if str(p.get("id")) == request.package_type),
                 None,
             )
-            candidates: list[dict[str, Any]] = []
         else:
             package = _package_for_weight(package_types, request.package_type)
-            candidates = []
             if package is None:
                 package, candidates = _match(
                     package_types, request.package_type, ("shipmentType",)
                 )
         if package is None:
-            return _not_resolved(
-                "package type", request.package_type, candidates, package_types,
-                "shipmentType", "package_type",
+            labels = list(PACKAGE_OPTION_LABELS.values())
+            return _fail(
+                f"Unknown package type '{request.package_type}'; ask the user for "
+                "the total shipment weight.",
+                available=labels,
+                **{SUGGEST_KEY: _suggest("package_type", labels)},
             )
         package_id = package.get("id")
+        package_label = PACKAGE_OPTION_LABELS.get(
+            package_id, str(package.get("shipmentType") or package_id)
+        )
         custom = package_id == CUSTOM_PACKAGE_TYPE_ID
-        if custom and request.custom_weight_kg is None:
+        if custom and custom_weight_kg is None:
             return _fail("The Custom package type needs custom_weight_kg; ask the user.")
         details = await lookups.package_details(package_id)
         if code != SPOT:
@@ -1335,8 +1379,8 @@ class ShipmentActionTools:
                 "packageType": package_id,
                 # As on the web page: the package type id doubles as the
                 # weight band, unless the type is Custom.
-                "weight": request.custom_weight_kg if custom else package_id,
-                "customWeight": request.custom_weight_kg if custom else None,
+                "weight": custom_weight_kg if custom else package_id,
+                "customWeight": custom_weight_kg if custom else None,
                 "cost": times("cost"),
                 "volume": times("volume"),
                 "deliverDate": _calendar_date(request.pickup_date),
@@ -1445,7 +1489,7 @@ class ShipmentActionTools:
         destination_text = _one_line(
             payload["address"], payload["addressAdditionalLine"], payload["addressCity"]
         )
-        packages = f"{request.number_of_packages} x {package.get('shipmentType')}"
+        packages = f"{request.number_of_packages} x {package_label}"
         summary = {
             "shipmentType": shipment_type["name"],
             "shipper": origin_shipper["label"] if origin_shipper else None,
@@ -1474,7 +1518,7 @@ class ShipmentActionTools:
             "state": payload["addressState"],
             "zipCode": payload["addressZipCode"],
             "packages": packages,
-            "customWeightKg": request.custom_weight_kg if custom else None,
+            "customWeightKg": custom_weight_kg if custom else None,
             "pickupDate": payload["deliverDate"],
             "deliveryWindow": (
                 f"{request.delivery_start_time}-{request.delivery_end_time}"
@@ -1769,7 +1813,7 @@ class ShipmentActionTools:
         if field_name == "shipment_type":
             return [t["name"] for t in await lookups._load_shipment_types()]
         if field_name == "package_type":
-            return _values(await self._list(EndpointName.PACKAGE_TYPES, token), "shipmentType")
+            return list(PACKAGE_OPTION_LABELS.values())
         if field_name in {"shipper", "destination_shipper"}:
             return await self._shipper_values(lookups, request.shipment_type)
         lookups.states = await self._list(EndpointName.STATES, token)

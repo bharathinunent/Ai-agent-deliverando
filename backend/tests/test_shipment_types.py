@@ -383,7 +383,7 @@ async def test_one_file_can_mix_shipment_types() -> None:
     summary = prepared["summary"]
     assert (summary["ready"], summary["withProblems"]) == (4, 1)
     assert summary["problems"][0] == {
-        "row": 6, "error": "A Reverse shipment needs: Destination shipper",
+        "row": 6, "error": "A Reverse shipment needs: Destination shipper.",
     }
     assert [s["type"] for s in summary["shipments"]] == [
         "Standard", "Transfer", "Spot", "Reverse",

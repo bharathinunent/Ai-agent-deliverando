@@ -27,7 +27,9 @@ from app.tools.shipment_actions import (
     FieldOptionsInput,
     ShipmentActionTools,
     StatusUpdateInput,
+    PACKAGE_OPTION_LABELS,
     _match,
+    _package_option,
     shipment_type_code,
 )
 from tests.test_shipment_actions import (
@@ -213,11 +215,7 @@ async def test_messy_input_prepares_a_shipment() -> None:
 
 
 @pytest.mark.asyncio
-async def test_package_type_is_found_from_a_weight(monkeypatch: pytest.MonkeyPatch) -> None:
-    banded = [{"id": 4, "shipmentType": "Small (0-4 kg)"},
-              {"id": 6, "shipmentType": "Medium (5-10 kg)"},
-              {"id": 5, "shipmentType": "Custom"}]
-    monkeypatch.setattr("tests.test_shipment_actions.PACKAGE_TYPES", banded)
+async def test_package_type_is_found_from_a_weight() -> None:
     api = await open_api(FakeDeliverando())
     tools = ShipmentActionTools(api)
     try:
@@ -227,7 +225,34 @@ async def test_package_type_is_found_from_a_weight(monkeypatch: pytest.MonkeyPat
     finally:
         await api.close()
     assert result["ok"] is True
-    assert result["summary"]["packages"] == "2 x Medium (5-10 kg)"
+    assert result["summary"]["packages"] == "2 x Between 4 and 9 kg"
+
+
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ("Between 4 and 9 kg", (9, None)),
+        ("between 15 and 20 KG", (20, None)),
+        ("9", (9, None)),
+        ("custom", (5, None)),
+        ("Personalizar", (5, None)),
+        ("4 kg", (4, None)),
+        ("4.5 kg", (9, None)),
+        ("25 kg", (5, 25.0)),
+        ("Pequeño", None),
+    ],
+)
+def test_package_option_follows_the_web_pages_weight_picker(
+    said: str, expected: tuple[int, float | None] | None
+) -> None:
+    assert _package_option(said) == expected
+
+
+def test_package_type_options_are_the_web_pages_weight_bands() -> None:
+    assert list(PACKAGE_OPTION_LABELS.values()) == [
+        "Between 0 and 4 kg", "Between 4 and 9 kg", "Between 9 and 15 kg",
+        "Between 15 and 20 kg", "Custom",
+    ]
 
 
 # --------------------------------------------------------------------------- #
