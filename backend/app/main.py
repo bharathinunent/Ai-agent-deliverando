@@ -49,7 +49,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=[angular_origin],
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
     application.include_router(auth_router)

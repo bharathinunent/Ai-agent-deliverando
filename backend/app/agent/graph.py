@@ -52,6 +52,7 @@ class ShipmentAgent:
         model: BaseChatModel | None = None,
     ) -> None:
         chat_model = model or _build_chat_model(settings)
+        self._checkpointer = InMemorySaver()
         action_tools = create_shipment_action_tools(deliverando_api)
         self._graph = create_agent(
             model=chat_model,
@@ -62,7 +63,7 @@ class ShipmentAgent:
             ),
             context_schema=AgentRuntimeContext,
             middleware=[InputCheckMiddleware()],
-            checkpointer=InMemorySaver(),
+            checkpointer=self._checkpointer,
         )
         self._deliverando_api = deliverando_api
         self._can_create = settings.shipment_create_enabled
@@ -190,6 +191,24 @@ class ShipmentAgent:
         if not answer:
             raise AgentExecutionError("The assistant returned an empty response.")
         yield Reply(answer)
+
+    async def forget_conversation(
+        self, conversation_id: str, access_token: str
+    ) -> None:
+        """Drop everything held for a conversation the user deleted.
+
+        Its messages, any prepared action (which can then no longer be
+        confirmed), an uploaded file and the latest answer's options and data.
+        Only the caller's own conversation can be reached: the thread id is
+        derived from their token. Unknown conversations are ignored.
+        """
+        thread_id = _thread_id(conversation_id, access_token)
+        await self._checkpointer.adelete_thread(thread_id)
+        self._pending_actions.discard(thread_id)
+        self._uploads.forget(thread_id)
+        self._suggestions.forget(thread_id)
+        self._display.forget(thread_id)
+        self._last_turn.pop(thread_id, None)
 
     def suggestions_for(
         self, conversation_id: str, access_token: str

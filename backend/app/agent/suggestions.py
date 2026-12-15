@@ -69,6 +69,9 @@ class SuggestionStore:
             return None
         return entry.suggestions
 
+    def forget(self, thread_id: str) -> None:
+        self._entries.pop(thread_id, None)
+
     def _purge(self) -> None:
         cutoff = time.monotonic() - self._ttl
         for key in [k for k, v in self._entries.items() if v.created_at < cutoff]:

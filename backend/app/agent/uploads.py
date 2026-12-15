@@ -35,6 +35,9 @@ class UploadStore:
         upload = self._uploads.get(thread_id)
         return upload.sheet if upload else None
 
+    def forget(self, thread_id: str) -> None:
+        self._uploads.pop(thread_id, None)
+
     def _purge(self) -> None:
         cutoff = time.monotonic() - self._ttl
         for key in [k for k, v in self._uploads.items() if v.created_at < cutoff]:

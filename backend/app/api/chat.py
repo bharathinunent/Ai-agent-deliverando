@@ -11,6 +11,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Path,
     Request,
     Response,
     UploadFile,
@@ -170,6 +171,25 @@ async def chat_upload_stream(
         conversation_id,
         access_token,
     )
+
+
+@router.delete(
+    "/api/chat/conversations/{conversation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_conversation(
+    conversation_id: Annotated[str, Path(min_length=1, max_length=128)],
+    request: Request,
+    access_token: Annotated[str, Depends(require_authenticated_user)],
+) -> Response:
+    """Forget a conversation the user deleted from their chat history.
+
+    Idempotent: a conversation the server no longer holds (expired, restarted,
+    or deleted before) is also answered with 204.
+    """
+    agent: ShipmentAgent = request.app.state.agent
+    await agent.forget_conversation(conversation_id.strip(), access_token)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/api/chat/shipment-template")
