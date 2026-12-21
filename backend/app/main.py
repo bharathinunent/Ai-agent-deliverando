@@ -14,6 +14,7 @@ from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router
 from app.config import Settings
 from app.services.deliverando_api import DeliverandoAPIService
+from app.tools.shipment_actions import ShipmentActionTools
 
 
 def create_app(
@@ -35,6 +36,7 @@ def create_app(
             application.state.settings = loaded_settings
             application.state.deliverando_api = api_service
             application.state.agent = ShipmentAgent(loaded_settings, api_service)
+            application.state.shipment_options = ShipmentActionTools(api_service)
             yield
         finally:
             await api_service.close()

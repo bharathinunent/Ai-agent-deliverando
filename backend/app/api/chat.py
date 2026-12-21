@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 import json
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -12,6 +12,7 @@ from fastapi import (
     Form,
     HTTPException,
     Path,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -34,6 +35,7 @@ from app.services.deliverando_api import (
     DeliverandoForbiddenError,
     DeliverandoUnauthorizedError,
 )
+from app.tools.shipment_actions import FieldOptionsInput
 from app.services.shipment_sheet import (
     MAX_FILE_BYTES,
     XLSX_MEDIA_TYPE,
@@ -190,6 +192,57 @@ async def delete_conversation(
     agent: ShipmentAgent = request.app.state.agent
     await agent.forget_conversation(conversation_id.strip(), access_token)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+FormOptionField = Literal[
+    "shipment_type", "shipper", "destination_shipper",
+    "state", "zone", "origin_state", "origin_zone",
+]
+
+
+@router.get("/api/chat/field-options")
+async def field_options(
+    request: Request,
+    field: Annotated[FormOptionField, Query()],
+    access_token: Annotated[str, Depends(require_authenticated_user)],
+    state: Annotated[str | None, Query(max_length=100)] = None,
+    shipment_type: Annotated[str | None, Query(max_length=40)] = None,
+) -> dict[str, Any]:
+    """The values the new shipment form can offer for a field, read for this user.
+
+    The same lists the assistant offers as buttons: the shipment types enabled
+    for the account, its shippers for a type, the regions, and a region's zones.
+    """
+    if not request.app.state.deliverando_api.settings.shipment_create_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Creating shipments is not enabled for the assistant.",
+        )
+    options = request.app.state.shipment_options
+    try:
+        values = await options.option_values(
+            FieldOptionsInput(field=field, state=state, shipment_type=shipment_type),
+            access_token,
+        )
+    except DeliverandoUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="The supplied access token is invalid or expired.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except DeliverandoForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The supplied access token does not have permission.",
+        ) from exc
+    except DeliverandoAPIError as exc:
+        logger.warning("Field options are unavailable (%s).", type(exc).__name__)
+        values = {"error": "The options cannot be read right now."}
+    if isinstance(values, dict):
+        # A region that does not resolve, or a type the account cannot use:
+        # the form falls back to free text, which the assistant checks later.
+        return {"field": field, "options": [], "error": values.get("error")}
+    return {"field": field, "options": values}
 
 
 @router.get("/api/chat/shipment-template")

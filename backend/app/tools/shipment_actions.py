@@ -1787,6 +1787,16 @@ class ShipmentActionTools:
             SUGGEST_KEY: suggestion,
         }
 
+    async def option_values(
+        self, request: FieldOptionsInput, token: str
+    ) -> list[str] | dict[str, Any]:
+        """Every valid value for a field, for the web form's lists, or a `_fail`.
+
+        Deliverando errors are raised, so the caller can tell an expired
+        session apart from a list that cannot be read.
+        """
+        return await self._option_values(request, token)
+
     async def _option_values(
         self, request: FieldOptionsInput, token: str
     ) -> list[str] | dict[str, Any]:
