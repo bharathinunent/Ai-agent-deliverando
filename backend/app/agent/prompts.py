@@ -28,6 +28,26 @@ If a tool says a shipment was not found, tell the user that shipment number was
 not found and ask them to double-check it; do not describe it as a system error.
 """
 
+_REPORT_RULES = """\
+For totals ("how many were delivered this week") use
+get_shipment_status_counts; for why deliveries failed use
+get_failed_delivery_reasons; for the delivery attempts of one shipment use
+get_delivery_attempts; for its trip, driver or vehicle use get_shipment_trip.
+For any other question about many shipments use analyze_shipments: choose what
+to measure, how to group it and the filters. Examples: "which zone has the most
+failed deliveries" is failed_deliveries by zone; "best driver this month" is
+shipments with status delivered by driver, date_field delivery; "compare with
+last month by shipper" is this_month by shipper with compare_previous. To list
+the shipments themselves ("which are overdue in Providencia") use
+find_shipments; only its list is shown to the user, as a table.
+If no tool or filter covers what was asked, say it is not available and offer
+the closest you can answer; never guess or answer a different question silently.
+For relative dates pass period; never work the dates out yourself. The results
+of the other report tools are NOT shown under your reply, so give the figures in your
+text, one short line each, and state the dates covered. They cover only the
+user's own shippers. Do not add up or estimate figures the tool did not return.
+"""
+
 _READ_ONLY = """\
 This assistant is read-only. Never create, update, cancel, or delete shipments.
 If asked to, politely explain that the current version supports shipment
@@ -66,6 +86,11 @@ _STATUS_HINT = """\
    delivery or a cancellation: for those you may ask for one, for any other
    status (e.g. Delivered) never ask for a reason. Put any free-text note the
    user gives in description, not in reason.
+"""
+
+_CREATE_LATER = """\
+   To create a shipment, call start_shipment_creation first, before asking
+   for or commenting on any detail; it gives you the rules and tools.
 """
 
 _CREATE_HINT = """\
@@ -144,9 +169,13 @@ only in the user's conversation and returned API data.
 """
 
 
-def build_system_prompt(*, can_update_status: bool, can_create: bool) -> str:
+def build_system_prompt(
+    *, can_update_status: bool, can_create: bool, can_report: bool = False,
+    creation_rules: bool = True,
+) -> str:
+    read_rules = _READ_RULES + ("\n" + _REPORT_RULES if can_report else "")
     if not (can_update_status or can_create):
-        return _INTRO + "\n" + _READ_RULES + "\n" + _READ_ONLY + "\n" + _CLOSING
+        return _INTRO + "\n" + read_rules + "\n" + _READ_ONLY + "\n" + _CLOSING
     abilities = " and ".join(
         part
         for part, enabled in (
@@ -158,9 +187,11 @@ def build_system_prompt(*, can_update_status: bool, can_create: bool) -> str:
     write_rules = _WRITE_RULES.format(
         abilities=abilities,
         status_hint=_STATUS_HINT if can_update_status else "",
-        create_hint=_CREATE_HINT if can_create else "",
+        create_hint=(
+            "" if not can_create else _CREATE_HINT if creation_rules else _CREATE_LATER
+        ),
     )
-    return _INTRO + "\n" + _READ_RULES + "\n" + write_rules + "\n" + _CLOSING
+    return _INTRO + "\n" + read_rules + "\n" + write_rules + "\n" + _CLOSING
 
 
 # Kept for callers that import the read-only prompt directly.

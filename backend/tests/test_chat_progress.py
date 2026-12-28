@@ -52,7 +52,7 @@ async def test_a_lookup_reports_each_step_then_the_reply() -> None:
     ]))
     try:
         agent = ShipmentAgent(make_settings(), api, model=model)
-        events = await collect(agent.stream("Where is 734407?", "conv-1", "secret"))
+        events = await collect(agent.stream("Any news about 734407?", "conv-1", "secret"))
     finally:
         await api.close()
 

@@ -114,6 +114,12 @@ class DeliverandoAPIService:
             self._client = httpx.AsyncClient(
                 timeout=self._settings.request_timeout_seconds,
                 transport=self._transport,
+                # Reconnecting costs about a second; httpx drops idle ones after 5 s.
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=50,
+                ),
             )
 
     async def close(self) -> None:

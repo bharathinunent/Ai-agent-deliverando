@@ -37,6 +37,81 @@ Set the environment variables in `.env`:
 | `DELIVERANDO_TRACKING_ID_PARAM` | No | Shipment number parameter for history (`shipmentId`); defaults to `DELIVERANDO_SHIPMENT_ID_PARAM`. |
 | `DELIVERANDO_REQUEST_TIMEOUT_SECONDS` | No | HTTP timeout; defaults to `15`. |
 
+### Shipment reports from the database (optional)
+
+With `CHAT_DB_HOST`, `CHAT_DB_PORT` (default 3306), `CHAT_DB_NAME`,
+`CHAT_DB_USER` and `CHAT_DB_PASSWORD` set, and `DELIVERANDO_SHIPPERS_PATH`
+configured, the chat can also answer from MariaDB: shipment counts by status and
+date, failed deliveries by reason, and the delivery attempts and trips of a
+shipment (`app/tools/report_tools.py`).
+
+- The SQL is fixed; the model only chooses a report, dates or a shipment number.
+- The database holds every company's data, so each query is limited to the
+  shippers `DELIVERANDO_SHIPPERS_PATH` returns for the user's token. Shipments
+  without a shipper (some Spot ones) are therefore left out.
+- Report sessions are read-only, with 15 seconds per statement. The database
+  user needs no more than `SELECT` for them; see below for the chat history.
+- Days follow the database clock (UTC).
+
+### Chat history
+
+With the same `CHAT_DB_*` variables set, conversations are saved per user in
+MariaDB, so they are there after logging in again or on another device.
+
+- Two tables, created at startup when missing: `chatbot_conversations` and
+  `chatbot_messages` (`app/services/chatbot_database.py`). Everything the chatbot
+  stores has the `chatbot_` prefix. No other table is written or altered, and
+  there is no foreign key to `users`.
+- The database user needs `CREATE`, `REFERENCES`, `SELECT`, `INSERT`, `UPDATE`
+  and `DELETE` on those two tables, and `SELECT` on `token`.
+- The user is never taken from the request (`app/services/chatbot_users.py`):
+  Deliverando must accept the access token, and its `token` table must list it
+  as live, which gives the `user_id`. This is checked again after 5 minutes.
+- The backend saves each message itself, also when the chat is closed before
+  the answer arrives. If the database is down the chat still answers, unsaved.
+- The assistant's memory belongs to the user too. After a restart the last 20
+  messages of a reopened conversation are read back; an action that was waiting
+  for confirmation has to be prepared again.
+- Conversations are kept until the user deletes them. They can hold customer
+  data (names, addresses, phones), so decide how long they should be kept.
+
+| Endpoint | |
+| --- | --- |
+| `GET /api/chat/conversations` | The user's 200 most recent conversations |
+| `GET /api/chat/conversations/{id}` | Its newest 200 messages |
+| `DELETE /api/chat/conversations/{id}` | Delete one |
+| `DELETE /api/chat/conversations` | Delete all |
+| `PUT /api/chat/conversations/{id}/messages/{message_id}/feedback` | `{"feedback": "up"}`, `"down"` or `null` |
+
+They answer 503 when the history is not configured or not reachable.
+
+### Flexible questions
+
+`analyze_shipments` and `find_shipments` (`app/tools/analysis_tools.py`) answer
+other questions without giving the model SQL. It picks from fixed choices:
+
+- measure: shipments, packages, percent delivered, average delivery hours,
+  failed deliveries;
+- group by (up to two): status, shipper, region, zone, shipment type, driver,
+  failure reason, day, weekday, month; optionally against the previous period;
+- filters: dates (at most 366 days), status, shipper, region, zone, driver,
+  shipment type, overdue (delivery date passed and not finished).
+
+To support a new question, add a measure, group or filter to the tables there.
+
+The rules for creating shipments are most of a model request, so they are sent
+only once a conversation needs them (`app/agent/request_size.py`).
+
+### Quick answers
+
+Common questions are answered without the language model
+(`app/agent/quick_answers.py`), in English or Spanish: the status, details,
+history, delivery attempts or trip of a shipment number, shipment counts and
+failure reasons for a period, and the latest shipments. Every word has to be
+recognised; any other message goes to the model. Database and API connections
+are kept open between questions, and a user's shipper list is reused by the
+reports for 2 minutes.
+
 ### Write actions (optional)
 
 The chat can change a shipment's status and create shipments, sending the same
@@ -285,9 +360,8 @@ python -m pytest
 ```
 
 Tests use mocked HTTP transports and do not require live Deliverando or Claude
-credentials. The in-memory LangGraph checkpointer is suitable only for a
-single-process proof of concept; use a persistent checkpointer before deploying
-multiple workers.
+credentials. The assistant's working memory and prepared actions are kept in
+the process, so with several workers a user must stay on the same one.
 
 ## Request flow and file responsibilities
 
@@ -296,7 +370,8 @@ multiple workers.
 2. `app/api/chat.py` validates the request and checks the bearer token against
    the configured Deliverando authentication-validation GET endpoint.
 3. `app/agent/graph.py` invokes the LangGraph agent. Conversation IDs are
-   combined with a one-way token hash so different tokens cannot share memory.
+   combined with the user (or, when unknown, the token) in a one-way hash, so
+   different users cannot share memory. `app/api/chat_turn.py` saves the turn.
 4. `app/agent/context.py` passes the token and API client as runtime context;
    they are not added to model messages or checkpointed conversation state.
 5. `app/agent/prompts.py` constrains the agent to evidence-based answers and,

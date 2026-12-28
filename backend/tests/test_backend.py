@@ -500,7 +500,7 @@ async def test_agent_executes_selected_read_only_tool_with_runtime_token() -> No
     )
     try:
         agent = ShipmentAgent(make_settings(), api, model=model)
-        answer = await agent.invoke("Status for 734407?", "conversation-1", "secret")
+        answer = await agent.invoke("Any news about 734407?", "conversation-1", "secret")
     finally:
         await api.close()
     assert answer == "The API reports that it is in transit."

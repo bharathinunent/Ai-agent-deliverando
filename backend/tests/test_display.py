@@ -138,7 +138,7 @@ async def test_agent_answers_carry_cards_for_reads_reviews_and_results() -> None
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        await agent.invoke("details of 734407", "c", "secret")
+        await agent.invoke("tell me everything about 734407", "c", "secret")
         read = agent.display_for("c", "secret")
         await agent.invoke("mark it delivered", "c", "secret")
         review = agent.display_for("c", "secret")

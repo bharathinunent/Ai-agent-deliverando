@@ -1,5 +1,6 @@
 """Validated request and response models for chat endpoints."""
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -71,12 +72,47 @@ class DisplayBlockModel(BaseModel):
 
 class ChatResponse(BaseModel):
     conversation_id: str
+    # Set when the reply is saved in the history; feedback refers to it.
+    message_id: str | None = None
     answer: str
     # True when the answer asks the user to confirm a prepared write action,
     # so the client can offer Confirm / Cancel buttons.
     requires_confirmation: bool = False
     suggestions: SuggestionsModel | None = None
     display: list[DisplayBlockModel] | None = None
+
+
+class ConversationSummaryModel(BaseModel):
+    id: str
+    title: str
+    updated_at: datetime
+    message_count: int
+
+
+class ConversationListModel(BaseModel):
+    conversations: list[ConversationSummaryModel]
+
+
+class SavedMessageModel(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    text: str
+    sent_at: datetime
+    attachment: str | None = None
+    requires_confirmation: bool = False
+    suggestions: SuggestionsModel | None = None
+    display: list[DisplayBlockModel] | None = None
+    feedback: Literal["up", "down"] | None = None
+
+
+class ConversationModel(BaseModel):
+    id: str
+    messages: list[SavedMessageModel]
+
+
+class FeedbackRequest(BaseModel):
+    # null takes the feedback back.
+    feedback: Literal["up", "down"] | None
 
 
 class LoginRequest(BaseModel):

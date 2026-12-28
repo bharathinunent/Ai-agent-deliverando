@@ -1,6 +1,6 @@
 """Environment-backed application settings."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from typing import Mapping
 from urllib.parse import urlsplit
@@ -54,6 +54,22 @@ class Settings:
     shippers_by_type_path: str | None = None
     operational_params_path: str | None = None
     request_timeout_seconds: float = 15.0
+    # Database (CHAT_DB_*) for read-only shipment reports and for the chat
+    # history, kept in the chatbot_* tables. Both are off until set.
+    db_host: str | None = None
+    db_port: int = 3306
+    db_name: str | None = None
+    db_user: str | None = None
+    db_password: str | None = field(default=None, repr=False)
+
+    @property
+    def reports_enabled(self) -> bool:
+        # Without the shippers path a report could not be limited to the user's data.
+        return self.db_host is not None and self.shippers_path is not None
+
+    @property
+    def history_enabled(self) -> bool:
+        return self.db_host is not None
 
     @property
     def status_update_enabled(self) -> bool:
@@ -117,6 +133,19 @@ class Settings:
                 "DELIVERANDO_REQUEST_TIMEOUT_SECONDS must be a positive number."
             )
 
+        database = {
+            name: environ.get(name, "").strip()
+            for name in ("CHAT_DB_HOST", "CHAT_DB_NAME", "CHAT_DB_USER", "CHAT_DB_PASSWORD")
+        }
+        if any(database.values()) and not all(database.values()):
+            raise ConfigurationError(
+                "Missing database variables: "
+                + ", ".join(name for name, value in database.items() if not value)
+            )
+        db_port = environ.get("CHAT_DB_PORT", "").strip() or "3306"
+        if not db_port.isdecimal() or not 0 < int(db_port) < 65536:
+            raise ConfigurationError("CHAT_DB_PORT must be a port number.")
+
         return cls(
             anthropic_api_key=environ.get("ANTHROPIC_API_KEY", "").strip(),
             claude_model=environ.get("CLAUDE_MODEL", "").strip(),
@@ -162,6 +191,11 @@ class Settings:
                 environ, "DELIVERANDO_OPERATIONAL_PARAMS_PATH"
             ),
             request_timeout_seconds=timeout,
+            db_host=database["CHAT_DB_HOST"] or None,
+            db_port=int(db_port),
+            db_name=database["CHAT_DB_NAME"] or None,
+            db_user=database["CHAT_DB_USER"] or None,
+            db_password=database["CHAT_DB_PASSWORD"] or None,
         )
 
 

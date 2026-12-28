@@ -1,7 +1,8 @@
 """LangGraph-backed conversational shipment agent."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 import hashlib
+import json
 import logging
 import re
 from typing import Any, Literal
@@ -20,22 +21,31 @@ from app.agent.intents import needs_shipment_type
 from app.agent.pending_actions import PendingActionStore
 from app.agent.progress import TOOL_STEPS, Progress, Reply, Step
 from app.agent.prompts import build_system_prompt
+from app.agent.quick_answers import QuickAnswers, QuickQuestion, recognise, word
+from app.agent.request_size import RequestSizeMiddleware, start_shipment_creation
 from app.agent.suggestions import SuggestionStore, Suggestions
 from app.agent.uploads import UploadStore
 from app.config import Settings
+from app.services.chatbot_history import SavedMessage
+from app.services.chatbot_users import ChatbotUsers
 from app.services.deliverando_api import DeliverandoAPIService
+from app.services.shipment_database import ShipmentDatabase
 from app.services.shipment_sheet import ShipmentSheet
+from app.tools.analysis_tools import create_analysis_tools
+from app.tools.report_tools import ReportTools, create_report_tools
 from app.tools.shipment_actions import (
     create_shipment_action_tools,
     shipment_type_options,
 )
-from app.tools.shipment_tools import create_shipment_tools
+from app.tools.shipment_tools import ShipmentTools, create_shipment_tools
 
 logger = logging.getLogger(__name__)
 
 # A click on the Confirm / Cancel buttons under a prepared action.
 ConfirmationChoice = Literal["confirm", "cancel"]
 CONFIRM_TOOL = "confirm_shipment_action"
+# Larger results are left out of what the model later sees of a quick answer.
+MAX_REMEMBERED_RESULT = 1500
 
 
 class AgentExecutionError(RuntimeError):
@@ -43,26 +53,54 @@ class AgentExecutionError(RuntimeError):
 
 
 class ShipmentAgent:
-    """Maintains in-memory conversation state isolated by user and conversation."""
+    """Maintains in-memory conversation state isolated by user and conversation.
+
+    With `users`, state belongs to the user rather than to one access token, so
+    a conversation goes on after the token is renewed or the user logs in again.
+    """
 
     def __init__(
         self,
         settings: Settings,
         deliverando_api: DeliverandoAPIService,
         model: BaseChatModel | None = None,
+        users: ChatbotUsers | None = None,
     ) -> None:
+        self._users = users
         chat_model = model or _build_chat_model(settings)
         self._checkpointer = InMemorySaver()
         action_tools = create_shipment_action_tools(deliverando_api)
+        self._database = ShipmentDatabase(settings) if settings.reports_enabled else None
+        reports = (
+            ReportTools(deliverando_api, self._database)
+            if self._database is not None
+            else None
+        )
+        report_tools = (
+            [*create_report_tools(reports), *create_analysis_tools(reports, self._database)]
+            if reports is not None and self._database is not None
+            else []
+        )
+        middleware: list[Any] = [InputCheckMiddleware()]
+        if settings.shipment_create_enabled:
+            action_tools = [*action_tools, start_shipment_creation]
+            middleware.append(RequestSizeMiddleware(build_system_prompt(
+                can_update_status=settings.status_update_enabled,
+                can_create=True,
+                can_report=settings.reports_enabled,
+                creation_rules=False,
+            )))
+        self._quick_answers = QuickAnswers(ShipmentTools(deliverando_api), reports)
         self._graph = create_agent(
             model=chat_model,
-            tools=[*create_shipment_tools(deliverando_api), *action_tools],
+            tools=[*create_shipment_tools(deliverando_api), *report_tools, *action_tools],
             system_prompt=build_system_prompt(
                 can_update_status=settings.status_update_enabled,
                 can_create=settings.shipment_create_enabled,
+                can_report=settings.reports_enabled,
             ),
             context_schema=AgentRuntimeContext,
-            middleware=[InputCheckMiddleware()],
+            middleware=middleware,
             checkpointer=self._checkpointer,
         )
         self._deliverando_api = deliverando_api
@@ -72,6 +110,15 @@ class ShipmentAgent:
         self._suggestions = SuggestionStore()
         self._display = DisplayStore()
         self._last_turn: dict[str, str] = {}
+
+    async def warm_up(self) -> None:
+        """Open database connections before the first question needs them."""
+        if self._database is not None:
+            await self._database.warm_up()
+
+    async def close(self) -> None:
+        if self._database is not None:
+            await self._database.close()
 
     async def invoke_with_upload(
         self,
@@ -118,11 +165,32 @@ class ShipmentAgent:
         deciding that "yes" means yes; the model only reports the result.
         Cancel drops the action, so nothing can confirm it any more.
         """
-        thread_id = _thread_id(conversation_id, access_token)
+        thread_id = self._thread_id(conversation_id, access_token)
         config: Any = {"configurable": {"thread_id": thread_id}}
         previous_turn = self._last_turn.get(thread_id)
         turn_id = uuid.uuid4().hex
         self._last_turn[thread_id] = turn_id
+
+        context = AgentRuntimeContext(
+            access_token=access_token,
+            deliverando_api=self._deliverando_api,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            pending_actions=self._pending_actions,
+            uploads=self._uploads,
+            suggestions=self._suggestions,
+            display=self._display,
+        )
+        if choice is None and sheet is None:
+            question = recognise(message, reports_enabled=self._database is not None)
+            if question is not None:
+                yield Progress(question.step)
+                try:
+                    answer = await self._answer_quickly(question, message, context, config)
+                except Exception as exc:
+                    raise _execution_failed(exc) from exc
+                yield Reply(answer)
+                return
 
         if choice == "cancel":
             self._pending_actions.discard(thread_id)
@@ -162,16 +230,6 @@ class ShipmentAgent:
                 message = _type_question(types, message)
             yield Progress("understanding")
             graph_input = {"messages": [HumanMessage(content=message)]}
-        context = AgentRuntimeContext(
-            access_token=access_token,
-            deliverando_api=self._deliverando_api,
-            thread_id=thread_id,
-            turn_id=turn_id,
-            pending_actions=self._pending_actions,
-            uploads=self._uploads,
-            suggestions=self._suggestions,
-            display=self._display,
-        )
         tracker = _StepTracker()
         try:
             async for mode, chunk in self._graph.astream(
@@ -192,6 +250,72 @@ class ShipmentAgent:
             raise AgentExecutionError("The assistant returned an empty response.")
         yield Reply(answer)
 
+    async def _answer_quickly(
+        self,
+        question: QuickQuestion,
+        message: str,
+        context: AgentRuntimeContext,
+        config: Any,
+    ) -> str:
+        """Answer without the model, and remember it for follow-up questions."""
+        result = await self._quick_answers.read(question, context)
+        answer = word(question, result)
+        turn: list[Any] = [HumanMessage(content=message)]
+        content = json.dumps(result, ensure_ascii=False, default=str)
+        if len(content) <= MAX_REMEMBERED_RESULT:
+            call_id = f"quick-{uuid.uuid4().hex[:12]}"
+            args = {k: v for k, v in question.args.items() if v is not None}
+            call = {"name": question.tool, "args": args, "id": call_id, "type": "tool_call"}
+            turn += [
+                AIMessage(content="", tool_calls=[call]),
+                ToolMessage(content=content, name=question.tool, tool_call_id=call_id),
+            ]
+        turn.append(AIMessage(content=answer))
+        await self._graph.aupdate_state(config, {"messages": turn}, as_node="model")
+        return answer
+
+    def _thread_id(self, conversation_id: str, access_token: str) -> str:
+        user_id = self._users.known(access_token) if self._users is not None else None
+        owner = access_token if user_id is None else f"user:{user_id}"
+        return _thread_id(conversation_id, owner)
+
+    async def remembers(self, conversation_id: str, access_token: str) -> bool:
+        """Whether this conversation is still in memory."""
+        thread_id = self._thread_id(conversation_id, access_token)
+        return await self._checkpointer.aget_tuple(
+            {"configurable": {"thread_id": thread_id}}
+        ) is not None
+
+    async def recall(
+        self,
+        conversation_id: str,
+        access_token: str,
+        messages: Sequence[SavedMessage],
+    ) -> None:
+        """Put a saved conversation back in memory, so the user can continue it.
+
+        Only what was said comes back. An action that was waiting for
+        confirmation does not: it has to be prepared again.
+        """
+        turns: list[Any] = [
+            HumanMessage(content=_saved_question(m))
+            if m.role == "user"
+            else AIMessage(content=m.text)
+            for m in messages
+        ]
+        # From a question to an answer; a question left unanswered is dropped.
+        while turns and not isinstance(turns[0], HumanMessage):
+            turns.pop(0)
+        while turns and not isinstance(turns[-1], AIMessage):
+            turns.pop()
+        if turns:
+            thread_id = self._thread_id(conversation_id, access_token)
+            await self._graph.aupdate_state(
+                {"configurable": {"thread_id": thread_id}},
+                {"messages": turns},
+                as_node="model",
+            )
+
     async def forget_conversation(
         self, conversation_id: str, access_token: str
     ) -> None:
@@ -202,7 +326,7 @@ class ShipmentAgent:
         Only the caller's own conversation can be reached: the thread id is
         derived from their token. Unknown conversations are ignored.
         """
-        thread_id = _thread_id(conversation_id, access_token)
+        thread_id = self._thread_id(conversation_id, access_token)
         await self._checkpointer.adelete_thread(thread_id)
         self._pending_actions.discard(thread_id)
         self._uploads.forget(thread_id)
@@ -218,7 +342,7 @@ class ShipmentAgent:
         None while a prepared action awaits confirmation: then the choice is
         Confirm or Cancel, not a value.
         """
-        thread_id = _thread_id(conversation_id, access_token)
+        thread_id = self._thread_id(conversation_id, access_token)
         turn_id = self._last_turn.get(thread_id)
         if turn_id is None or self.awaits_confirmation(conversation_id, access_token):
             return None
@@ -226,13 +350,13 @@ class ShipmentAgent:
 
     def display_for(self, conversation_id: str, access_token: str) -> list[Block]:
         """Cards and tables of the shipment data behind the latest reply."""
-        thread_id = _thread_id(conversation_id, access_token)
+        thread_id = self._thread_id(conversation_id, access_token)
         turn_id = self._last_turn.get(thread_id)
         return [] if turn_id is None else self._display.get(thread_id, turn_id)
 
     def awaits_confirmation(self, conversation_id: str, access_token: str) -> bool:
         """Whether the latest reply in this conversation prepared an action to confirm."""
-        thread_id = _thread_id(conversation_id, access_token)
+        thread_id = self._thread_id(conversation_id, access_token)
         turn_id = self._last_turn.get(thread_id)
         return turn_id is not None and self._pending_actions.prepared_in_turn(
             thread_id, turn_id
@@ -341,6 +465,14 @@ def _upload_message(sheet: ShipmentSheet, message: str) -> str:
     return f"{note}\n{message.strip() or 'Create the shipments in this file.'}"
 
 
+def _saved_question(message: SavedMessage) -> str:
+    if message.attachment is None:
+        return message.text
+    return (
+        f'[Uploaded spreadsheet "{message.attachment}" earlier.]\n{message.text}'
+    ).strip()
+
+
 def _type_question(types: Suggestions, message: str) -> str:
     names = ", ".join(option.label for option in types.options)
     return (
@@ -351,8 +483,9 @@ def _type_question(types: Suggestions, message: str) -> str:
     )
 
 
-def _thread_id(conversation_id: str, access_token: str) -> str:
-    user_scope = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+def _thread_id(conversation_id: str, owner: str) -> str:
+    """`owner` is the access token, or `user:<id>` once the user is known."""
+    user_scope = hashlib.sha256(owner.encode("utf-8")).hexdigest()
     return hashlib.sha256(f"{user_scope}:{conversation_id}".encode("utf-8")).hexdigest()
 
 

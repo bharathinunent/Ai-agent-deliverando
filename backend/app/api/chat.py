@@ -23,18 +23,26 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.agent.graph import AgentExecutionError, ShipmentAgent
 from app.agent.progress import Progress, Reply, run_detached
+from app.api.chat_turn import ChatTurn
 from app.models.chat_models import (
     ChatRequest,
     ChatResponse,
+    ConversationListModel,
+    ConversationModel,
+    ConversationSummaryModel,
     DisplayBlockModel,
+    FeedbackRequest,
+    SavedMessageModel,
     SuggestedOptionModel,
     SuggestionsModel,
 )
+from app.services.chatbot_history import ChatbotHistory
 from app.services.deliverando_api import (
     DeliverandoAPIError,
     DeliverandoForbiddenError,
     DeliverandoUnauthorizedError,
 )
+from app.services.shipment_database import DatabaseError
 from app.tools.shipment_actions import FieldOptionsInput
 from app.services.shipment_sheet import (
     MAX_FILE_BYTES,
@@ -100,6 +108,8 @@ async def chat(
     access_token: str = Depends(require_authenticated_user),
 ) -> ChatResponse:
     agent = request.app.state.agent
+    turn = ChatTurn(request.app, body.conversation_id, access_token, body.message)
+    await turn.start()
     try:
         answer = await agent.invoke(
             body.message,
@@ -108,8 +118,13 @@ async def chat(
             choice=body.choice,
         )
     except AgentExecutionError as exc:
+        await turn.finish()
         raise _agent_failed(exc) from exc
-    return _chat_response(agent, body.conversation_id, answer, access_token)
+    response = turn.identify(
+        _chat_response(agent, body.conversation_id, answer, access_token)
+    )
+    await turn.finish(response)
+    return response
 
 
 @router.post(
@@ -125,13 +140,22 @@ async def chat_upload(
     """Chat message with a spreadsheet of shipments to create (.xlsx or .csv)."""
     conversation_id, sheet = await _read_upload(request, file, conversation_id)
     agent = request.app.state.agent
+    turn = ChatTurn(
+        request.app, conversation_id, access_token, message.strip(), sheet.file_name
+    )
+    await turn.start()
     try:
         answer = await agent.invoke_with_upload(
             sheet, message, conversation_id, access_token
         )
     except AgentExecutionError as exc:
+        await turn.finish()
         raise _agent_failed(exc) from exc
-    return _chat_response(agent, conversation_id, answer, access_token)
+    response = turn.identify(
+        _chat_response(agent, conversation_id, answer, access_token)
+    )
+    await turn.finish(response)
+    return response
 
 
 @router.post("/api/chat/stream")
@@ -149,6 +173,7 @@ async def chat_stream(
         ),
         body.conversation_id,
         access_token,
+        ChatTurn(request.app, body.conversation_id, access_token, body.message),
     )
 
 
@@ -172,7 +197,150 @@ async def chat_upload_stream(
         agent.stream(message, conversation_id, access_token, sheet=sheet),
         conversation_id,
         access_token,
+        ChatTurn(
+            request.app, conversation_id, access_token, message.strip(), sheet.file_name
+        ),
     )
+
+
+async def require_history_user(
+    request: Request,
+    access_token: Annotated[str, Depends(require_authenticated_user)],
+) -> int:
+    """The user whose saved conversations the request is about."""
+    if request.app.state.chatbot_users is None:
+        raise _history_unavailable()
+    try:
+        return await request.app.state.chatbot_users.resolve(access_token)
+    except DeliverandoUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="The supplied access token is invalid or expired.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except DeliverandoForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The supplied access token does not have permission.",
+        ) from exc
+    except (DeliverandoAPIError, DatabaseError) as exc:
+        logger.warning("The chat user cannot be checked (%s).", type(exc).__name__)
+        raise _history_unavailable() from exc
+
+
+ConversationId = Annotated[str, Path(min_length=1, max_length=128)]
+HistoryUser = Annotated[int, Depends(require_history_user)]
+
+
+@router.get("/api/chat/conversations")
+async def list_conversations(
+    request: Request, user_id: HistoryUser
+) -> ConversationListModel:
+    """The user's saved conversations, most recently used first."""
+    history: ChatbotHistory = request.app.state.chatbot_history
+    try:
+        conversations = await history.conversations(user_id)
+    except DatabaseError as exc:
+        raise _history_unavailable() from exc
+    return ConversationListModel(
+        conversations=[
+            ConversationSummaryModel(
+                id=c.id,
+                title=c.title,
+                updated_at=c.updated_at,
+                message_count=c.message_count,
+            )
+            for c in conversations
+        ]
+    )
+
+
+@router.get(
+    "/api/chat/conversations/{conversation_id}", response_model_exclude_none=True
+)
+async def get_conversation(
+    conversation_id: ConversationId,
+    request: Request,
+    user_id: HistoryUser,
+    access_token: Annotated[str, Depends(require_authenticated_user)],
+) -> ConversationModel:
+    """The messages of one of the user's saved conversations, oldest first."""
+    conversation_id = conversation_id.strip()
+    history: ChatbotHistory = request.app.state.chatbot_history
+    try:
+        saved = await history.messages(user_id, conversation_id)
+    except DatabaseError as exc:
+        raise _history_unavailable() from exc
+    if not saved:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="No such conversation."
+        )
+    messages = [
+        SavedMessageModel(
+            id=m.id,
+            role=m.role,
+            text=m.text,
+            sent_at=m.sent_at,
+            attachment=m.attachment,
+            display=m.display,
+            feedback=m.feedback,
+        )
+        for m in saved
+    ]
+    # Only the latest reply can still be acted on, and Confirm only while the
+    # action it prepared is waiting.
+    agent: ShipmentAgent = request.app.state.agent
+    messages[-1].requires_confirmation = saved[
+        -1
+    ].requires_confirmation and agent.awaits_confirmation(conversation_id, access_token)
+    if saved[-1].suggestions is not None:
+        messages[-1].suggestions = SuggestionsModel(**saved[-1].suggestions)
+    return ConversationModel(id=conversation_id, messages=messages)
+
+
+@router.put(
+    "/api/chat/conversations/{conversation_id}/messages/{message_id}/feedback",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def set_message_feedback(
+    conversation_id: ConversationId,
+    message_id: Annotated[str, Path(min_length=1, max_length=32)],
+    body: FeedbackRequest,
+    request: Request,
+    user_id: HistoryUser,
+) -> Response:
+    """Save the user's thumbs up or down on a reply; null takes it back."""
+    history: ChatbotHistory = request.app.state.chatbot_history
+    try:
+        found = await history.set_feedback(
+            user_id, conversation_id.strip(), message_id, body.feedback
+        )
+    except DatabaseError as exc:
+        raise _history_unavailable() from exc
+    if not found:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="No such message."
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete(
+    "/api/chat/conversations", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_all_conversations(
+    request: Request,
+    user_id: HistoryUser,
+    access_token: Annotated[str, Depends(require_authenticated_user)],
+) -> Response:
+    """Delete all the user's saved conversations."""
+    history: ChatbotHistory = request.app.state.chatbot_history
+    try:
+        deleted = await history.delete_all(user_id)
+    except DatabaseError as exc:
+        raise _history_unavailable() from exc
+    for conversation_id in deleted:
+        await request.app.state.agent.forget_conversation(conversation_id, access_token)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete(
@@ -180,17 +348,25 @@ async def chat_upload_stream(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def delete_conversation(
-    conversation_id: Annotated[str, Path(min_length=1, max_length=128)],
+    conversation_id: ConversationId,
     request: Request,
     access_token: Annotated[str, Depends(require_authenticated_user)],
 ) -> Response:
-    """Forget a conversation the user deleted from their chat history.
+    """Delete one of the user's conversations, saved and in memory.
 
-    Idempotent: a conversation the server no longer holds (expired, restarted,
-    or deleted before) is also answered with 204.
+    Idempotent: a conversation that does not exist (any more) is also answered
+    with 204. If it cannot be deleted from the history, that is a 503.
     """
+    conversation_id = conversation_id.strip()
+    history: ChatbotHistory | None = request.app.state.chatbot_history
+    if history is not None:
+        user_id = await require_history_user(request, access_token)
+        try:
+            await history.delete(user_id, conversation_id)
+        except DatabaseError as exc:
+            raise _history_unavailable() from exc
     agent: ShipmentAgent = request.app.state.agent
-    await agent.forget_conversation(conversation_id.strip(), access_token)
+    await agent.forget_conversation(conversation_id, access_token)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -280,23 +456,37 @@ def _stream_reply(
     events: AsyncIterator[Progress | Reply],
     conversation_id: str,
     access_token: str,
+    turn: ChatTurn,
 ) -> StreamingResponse:
     """Newline-delimited JSON: `status` events, then one `answer` or `error`.
 
     The run is detached from the connection, so closing the chat never stops
-    a confirmed action half way.
+    a confirmed action half way, and its reply is still saved.
     """
+
+    async def saved_events() -> AsyncIterator[Progress | ChatResponse]:
+        response: ChatResponse | None = None
+        await turn.start()
+        try:
+            async for event in events:
+                if isinstance(event, Progress):
+                    yield event
+                else:
+                    response = turn.identify(
+                        _chat_response(agent, conversation_id, event.answer, access_token)
+                    )
+                    # Sent before it is saved, so saving does not hold it up.
+                    yield response
+        finally:
+            await turn.finish(response)
 
     async def lines() -> AsyncIterator[str]:
         try:
-            async for event in run_detached(events):
+            async for event in run_detached(saved_events()):
                 if isinstance(event, Progress):
                     yield _ndjson(event.as_event())
                 else:
-                    response = _chat_response(
-                        agent, conversation_id, event.answer, access_token
-                    )
-                    yield _ndjson({"type": "answer", **response.model_dump(exclude_none=True)})
+                    yield _ndjson({"type": "answer", **event.model_dump(exclude_none=True)})
         except AgentExecutionError as exc:
             logger.error("Chat request failed (%s).", type(exc).__name__)
             yield _ndjson(
@@ -338,6 +528,13 @@ def _chat_response(
             else None
         ),
         display=[DisplayBlockModel(**block) for block in display] or None,
+    )
+
+
+def _history_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The chat history is not available right now.",
     )
 
 
