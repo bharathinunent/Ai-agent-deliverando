@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime, time, timedelta
 import io
 import json
@@ -393,3 +394,98 @@ def test_template_downloads_as_xlsx() -> None:
     assert load_workbook(io.BytesIO(response.content)).sheetnames == [
         "Shipments", "Instructions",
     ]
+
+
+class BusyDeliverando(FakeDeliverando):
+    """Lists what was saved, and counts how many requests overlap."""
+
+    def __init__(self, hidden: str | None = None) -> None:
+        super().__init__()
+        self.hidden = hidden  # an order missing from the list of the newest
+        self.saved: list[str] = []
+        self.running: dict[str, int] = {}
+        self.most: dict[str, int] = {}
+
+    async def answer(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.running[path] = self.running.get(path, 0) + 1
+        self.most[path] = max(self.most.get(path, 0), self.running[path])
+        await asyncio.sleep(0.002)
+        self.running[path] -= 1
+        response = self(request)
+        body = json.loads(request.content) if request.method == "POST" else {}
+        if path == "/save":
+            self.saved.append(body["customerOrder"])
+        if path == "/shipments":
+            found = [
+                {"shipmentId": 1000 + i, "customerOrder": order}
+                for i, order in enumerate(self.saved)
+                if order == body["order"] or (not body["order"] and order != self.hidden)
+            ]
+            return httpx.Response(200, json={"shipments": found[::-1][: body["maxResults"]]})
+        return response
+
+
+async def create_all(fake: BusyDeliverando, sheet: ShipmentSheet) -> dict[str, Any]:
+    harness = Harness(sheet)
+    harness.fake = fake
+    harness.api = DeliverandoAPIService(make_settings(), httpx.MockTransport(fake.answer))
+    harness.tools = ShipmentActionTools(harness.api)
+    await harness.api.open()
+    try:
+        prepared = await harness.prepare()
+        return await harness.tools.confirm(
+            prepared["confirmation_id"], harness.context("turn-2"))
+    finally:
+        await harness.api.close()
+
+
+@pytest.mark.asyncio
+async def test_a_large_file_overlaps_reads_but_not_more_saves() -> None:
+    fake = BusyDeliverando()
+    rows = [shipment_row(f"L{i}", **{"Address": f"Av. Providencia {i}"}) for i in range(30)]
+    done = await create_all(fake, sheet_of(*rows))
+
+    assert done["data"]["created"] == 30
+    assert sorted(fake.saved) == sorted(f"L{i}" for i in range(30))
+    assert fake.most["/save"] == 4
+    assert 4 < fake.most["/geocode"] <= 8
+    assert fake.paths().count("/shipments") == 1
+    # Each row reports the number of its own shipment.
+    for entry in done["data"]["createdShipments"]:
+        assert fake.saved[entry["shipmentId"] - 1000] == entry["customerOrder"]
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_address_is_checked_once() -> None:
+    fake = BusyDeliverando()
+    done = await create_all(fake, sheet_of(
+        *(shipment_row(f"R{i}", Address="Av. Providencia 1") for i in range(5))))
+    assert done["data"]["created"] == 5
+    assert fake.paths().count("/geocode") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_number_missing_from_the_list_is_looked_up_alone() -> None:
+    fake = BusyDeliverando(hidden="M1")
+    done = await create_all(fake, sheet_of(*(shipment_row(f"M{i}") for i in range(3))))
+    assert all("shipmentId" in entry for entry in done["data"]["createdShipments"])
+    assert fake.paths().count("/shipments") == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unverifiable_address_stops_only_its_rows() -> None:
+    class OneBad(BusyDeliverando):
+        async def answer(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/geocode" and b"Bad 1" in request.content:
+                return httpx.Response(200, json={"status": "PARTIALLY_NORMALIZED"})
+            if request.url.path == "/geocode" and b"Down 1" in request.content:
+                return httpx.Response(500)
+            return await super().answer(request)
+
+    fake = OneBad()
+    done = await create_all(fake, sheet_of(
+        shipment_row("U1"), shipment_row("U2", Address="Bad 1"),
+        shipment_row("U3", Address="Bad 1"), shipment_row("U4", Address="Down 1")))
+    assert fake.saved == ["U1"]
+    assert [f["row"] for f in done["data"]["failedRows"]] == [3, 4, 5]

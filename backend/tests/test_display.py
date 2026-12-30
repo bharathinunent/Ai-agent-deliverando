@@ -11,6 +11,7 @@ from app.agent.display import (
     MAX_BLOCKS_PER_ANSWER,
     DisplayStore,
     history_block,
+    page_block,
     read_block,
     result_block,
     review_block,
@@ -184,3 +185,24 @@ def test_chat_response_includes_display_only_when_there_is_some() -> None:
     assert block["kind"] == "shipment" and block["status"] == "Failed"
     assert block["fields"][0] == {"key": "customerOrder", "value": "PO-77"}
     assert "display" not in plain
+
+
+def test_text_answers_about_a_shipment_link_to_its_page() -> None:
+    for name in ("get_delivery_attempts", "get_shipment_trip", "get_shipment_records"):
+        assert read_block(name, {"ok": True, "data": {"shipmentId": 5}}) == {
+            "kind": "page", "page": "shipment", "shipment_id": 5}
+        assert read_block(name, {"ok": False, "error": "x"}) is None
+
+
+def test_a_page_is_linked_once() -> None:
+    link, card = page_block("shipment", 5), shipment_block({"shipmentId": "5"})
+    for blocks in ([link, card], [card, link]):
+        store = DisplayStore()
+        for block in blocks:
+            store.add("t", "1", block)
+        assert store.get("t", "1") == [card]
+    store = DisplayStore()
+    others = [link, page_block("shipment", 6), page_block("trips")]
+    for block in [*others, link]:
+        store.add("t", "1", block)
+    assert store.get("t", "1") == others

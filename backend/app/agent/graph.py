@@ -17,12 +17,33 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent.context import AgentRuntimeContext
 from app.agent.display import Block, DisplayStore
 from app.agent.input_check import InputCheckMiddleware
-from app.agent.intents import needs_shipment_type
+from app.agent.intents import _words, needs_shipment_type
 from app.agent.pending_actions import PendingActionStore
 from app.agent.progress import TOOL_STEPS, Progress, Reply, Step
 from app.agent.prompts import build_system_prompt
-from app.agent.quick_answers import QuickAnswers, QuickQuestion, recognise, word
-from app.agent.request_size import RequestSizeMiddleware, start_shipment_creation
+from app.agent.quick_actions import (
+    QuickActions,
+    cancelled_text,
+    choice_language,
+    done_text,
+    only_asks_to_create,
+    type_question,
+    typed_choice,
+)
+from app.agent.quick_answers import (
+    Language,
+    QuickAnswers,
+    QuickQuestion,
+    _language,
+    recognise,
+    word,
+)
+from app.agent.quick_reports import Call, QuickReports, recognise_report
+from app.agent.request_size import (
+    RequestSizeMiddleware,
+    open_more_reports,
+    start_shipment_creation,
+)
 from app.agent.suggestions import SuggestionStore, Suggestions
 from app.agent.uploads import UploadStore
 from app.config import Settings
@@ -32,8 +53,10 @@ from app.services.deliverando_api import DeliverandoAPIService
 from app.services.shipment_database import ShipmentDatabase
 from app.services.shipment_sheet import ShipmentSheet
 from app.tools.analysis_tools import create_analysis_tools
+from app.tools.operations_tools import create_operations_tools
 from app.tools.report_tools import ReportTools, create_report_tools
 from app.tools.shipment_actions import (
+    ShipmentActionTools,
     create_shipment_action_tools,
     shipment_type_options,
 )
@@ -69,7 +92,14 @@ class ShipmentAgent:
         self._users = users
         chat_model = model or _build_chat_model(settings)
         self._checkpointer = InMemorySaver()
-        action_tools = create_shipment_action_tools(deliverando_api)
+        # Shared with the quick path, so both use the same cached lists.
+        actions = ShipmentActionTools(deliverando_api)
+        action_tools = create_shipment_action_tools(deliverando_api, actions)
+        self._quick_actions = QuickActions(
+            actions,
+            can_update_status=settings.status_update_enabled,
+            can_create=settings.shipment_create_enabled,
+        )
         self._database = ShipmentDatabase(settings) if settings.reports_enabled else None
         reports = (
             ReportTools(deliverando_api, self._database)
@@ -77,20 +107,32 @@ class ShipmentAgent:
             else None
         )
         report_tools = (
-            [*create_report_tools(reports), *create_analysis_tools(reports, self._database)]
+            [
+                *create_report_tools(reports),
+                *create_analysis_tools(reports, self._database),
+                *create_operations_tools(reports, self._database),
+                open_more_reports,
+            ]
             if reports is not None and self._database is not None
             else []
         )
         middleware: list[Any] = [InputCheckMiddleware()]
         if settings.shipment_create_enabled:
             action_tools = [*action_tools, start_shipment_creation]
-            middleware.append(RequestSizeMiddleware(build_system_prompt(
+        middleware.append(RequestSizeMiddleware(
+            lambda creation, records: build_system_prompt(
                 can_update_status=settings.status_update_enabled,
-                can_create=True,
+                can_create=settings.shipment_create_enabled,
                 can_report=settings.reports_enabled,
-                creation_rules=False,
+                creation_rules=creation,
+                record_rules=records,
             )))
         self._quick_answers = QuickAnswers(ShipmentTools(deliverando_api), reports)
+        self._quick_reports = (
+            QuickReports(ShipmentTools(deliverando_api), reports, self._database)
+            if reports is not None and self._database is not None
+            else None
+        )
         self._graph = create_agent(
             model=chat_model,
             tools=[*create_shipment_tools(deliverando_api), *report_tools, *action_tools],
@@ -161,9 +203,10 @@ class ShipmentAgent:
         `choice` is set when the user pressed Confirm or Cancel under the
         summary of a prepared action; `message` is then the button's text.
         Confirm runs `confirm_shipment_action` straight away for the action
-        the previous reply prepared, which saves a model round trip spent
-        deciding that "yes" means yes; the model only reports the result.
-        Cancel drops the action, so nothing can confirm it any more.
+        the previous reply prepared, and the result is worded in code; the
+        model is asked only to explain a change that failed. Cancel drops the
+        action, so nothing can confirm it any more. A typed "yes" or "cancel"
+        right after the summary counts as the button.
         """
         thread_id = self._thread_id(conversation_id, access_token)
         config: Any = {"configurable": {"thread_id": thread_id}}
@@ -181,6 +224,13 @@ class ShipmentAgent:
             suggestions=self._suggestions,
             display=self._display,
         )
+        waiting = (
+            self._pending_actions.prepared_in(thread_id, previous_turn)
+            if previous_turn is not None
+            else None
+        )
+        if choice is None and sheet is None and waiting is not None:
+            choice = typed_choice(message)
         if choice is None and sheet is None:
             question = recognise(message, reports_enabled=self._database is not None)
             if question is not None:
@@ -191,12 +241,58 @@ class ShipmentAgent:
                     raise _execution_failed(exc) from exc
                 yield Reply(answer)
                 return
+            report = recognise_report(message) if self._quick_reports is not None else None
+            if report is not None and self._quick_reports is not None:
+                yield Progress(report.step)
+                try:
+                    found = await self._quick_reports.answer(report, context)
+                    if found is not None:
+                        await self._remember(config, message, found[0], _short(found[1]))
+                except Exception as exc:
+                    raise _execution_failed(exc) from exc
+                if found is not None:
+                    yield Reply(found[0])
+                    return
+            request = self._quick_actions.recognise(message, thread_id, previous_turn)
+            if request is not None:
+                yield Progress("validating")
+                try:
+                    done = await self._quick_actions.prepare(request, context)
+                    if done is not None:
+                        await self._remember(
+                            config, message, done.answer, [(done.tool, done.args, done.result)]
+                        )
+                except Exception as exc:
+                    raise _execution_failed(exc) from exc
+                if done is not None:
+                    yield Reply(done.answer)
+                    return
+            elif self._can_create and only_asks_to_create(message):
+                yield Progress("loading_options")
+                try:
+                    types = await shipment_type_options(self._deliverando_api, access_token)
+                    self._suggestions.put(thread_id, turn_id, types)
+                    answer = type_question(types, message)
+                    await self._remember(config, message, answer)
+                except Exception as exc:
+                    raise _execution_failed(exc) from exc
+                yield Reply(answer)
+                return
 
         if choice == "cancel":
             self._pending_actions.discard(thread_id)
-        confirmation_id = (
-            self._pending_actions.prepared_in(thread_id, previous_turn)
-            if choice == "confirm" and previous_turn is not None
+            if waiting is not None:
+                answer = cancelled_text(choice_language(message))
+                try:
+                    await self._remember(config, message, answer)
+                except Exception as exc:
+                    raise _execution_failed(exc) from exc
+                yield Reply(answer)
+                return
+        confirmation_id = waiting if choice == "confirm" else None
+        confirmed = (
+            self._pending_actions.get(confirmation_id, thread_id)
+            if confirmation_id is not None
             else None
         )
         graph_input: dict[str, Any] | None
@@ -220,7 +316,23 @@ class ShipmentAgent:
             if sheet is not None:
                 yield Progress("reading_file")
                 self._uploads.put(thread_id, sheet)
+                only_file = not message.strip()
                 message = _upload_message(sheet, message)
+                if only_file:
+                    yield Progress("validating")
+                    try:
+                        done = await self._quick_actions.prepare_upload(
+                            context, await self._language(config))
+                        if done is not None:
+                            await self._remember(
+                                config, message, done.answer,
+                                [(done.tool, done.args, done.result)],
+                            )
+                    except Exception as exc:
+                        raise _execution_failed(exc) from exc
+                    if done is not None:
+                        yield Reply(done.answer)
+                        return
             elif self._can_create and needs_shipment_type(message):
                 # The type decides which details are needed, so it is asked
                 # first, with the account's types as buttons.
@@ -231,6 +343,34 @@ class ShipmentAgent:
             yield Progress("understanding")
             graph_input = {"messages": [HumanMessage(content=message)]}
         tracker = _StepTracker()
+        if confirmed is not None:
+            try:
+                # Stops once the change is sent, before the model is asked.
+                async for mode, chunk in self._graph.astream(
+                    graph_input,
+                    context=context,
+                    config=config,
+                    stream_mode=["updates", "custom"],
+                    interrupt_before=["model"],
+                ):
+                    for progress in tracker.read(mode, chunk):
+                        yield progress
+                text = done_text(
+                    confirmed.kind,
+                    confirmed.summary,
+                    await self._last_result(config),
+                    choice_language(message),
+                )
+                if text is not None:
+                    await self._graph.aupdate_state(
+                        config, {"messages": [AIMessage(content=text)]}, as_node="model"
+                    )
+            except Exception as exc:
+                raise _execution_failed(exc) from exc
+            if text is not None:
+                yield Reply(text)
+                return
+            # It failed: go on to the model, which explains why.
         try:
             async for mode, chunk in self._graph.astream(
                 graph_input,
@@ -260,19 +400,54 @@ class ShipmentAgent:
         """Answer without the model, and remember it for follow-up questions."""
         result = await self._quick_answers.read(question, context)
         answer = word(question, result)
+        await self._remember(
+            config, message, answer, _short([(question.tool, question.args, result)])
+        )
+        return answer
+
+    async def _remember(
+        self,
+        config: Any,
+        message: str,
+        answer: str,
+        calls: Sequence[Call] = (),
+    ) -> None:
+        """Add a turn answered in code to the conversation the model sees.
+
+        `calls` are the tools that were run, with their arguments and results.
+        """
         turn: list[Any] = [HumanMessage(content=message)]
-        content = json.dumps(result, ensure_ascii=False, default=str)
-        if len(content) <= MAX_REMEMBERED_RESULT:
+        requests, results = [], []
+        for name, args, result in calls:
             call_id = f"quick-{uuid.uuid4().hex[:12]}"
-            args = {k: v for k, v in question.args.items() if v is not None}
-            call = {"name": question.tool, "args": args, "id": call_id, "type": "tool_call"}
-            turn += [
-                AIMessage(content="", tool_calls=[call]),
-                ToolMessage(content=content, name=question.tool, tool_call_id=call_id),
-            ]
+            given = {k: v for k, v in args.items() if v is not None}
+            requests.append({"name": name, "args": given, "id": call_id, "type": "tool_call"})
+            content = json.dumps(result, ensure_ascii=False, default=str)
+            results.append(ToolMessage(content=content, name=name, tool_call_id=call_id))
+        if requests:
+            turn += [AIMessage(content="", tool_calls=requests), *results]
         turn.append(AIMessage(content=answer))
         await self._graph.aupdate_state(config, {"messages": turn}, as_node="model")
-        return answer
+
+    async def _language(self, config: Any) -> Language:
+        """The language the user last wrote in; a file alone does not say."""
+        state = await self._graph.aget_state(config)
+        for message in reversed(state.values.get("messages") or []):
+            if isinstance(message, HumanMessage):
+                return _language(set(_words(_message_text(message.content))))
+        return "en"
+
+    async def _last_result(self, config: Any) -> dict[str, Any]:
+        """The result of the tool that ran last; empty if it cannot be read."""
+        state = await self._graph.aget_state(config)
+        messages = state.values.get("messages") or []
+        if not messages or not isinstance(messages[-1], ToolMessage):
+            return {}
+        try:
+            result = json.loads(_message_text(messages[-1].content))
+        except ValueError:
+            return {}
+        return result if isinstance(result, dict) else {}
 
     def _thread_id(self, conversation_id: str, access_token: str) -> str:
         user_id = self._users.known(access_token) if self._users is not None else None
@@ -329,6 +504,7 @@ class ShipmentAgent:
         thread_id = self._thread_id(conversation_id, access_token)
         await self._checkpointer.adelete_thread(thread_id)
         self._pending_actions.discard(thread_id)
+        self._quick_actions.forget(thread_id)
         self._uploads.forget(thread_id)
         self._suggestions.forget(thread_id)
         self._display.forget(thread_id)
@@ -451,6 +627,12 @@ def _execution_failed(exc: Exception) -> AgentExecutionError:
         f": {detail}" if detail else ".",
     )
     return AgentExecutionError("The assistant could not complete the request.")
+
+
+def _short(calls: Sequence[Call]) -> Sequence[Call]:
+    """The calls if they are small enough to send with every later question."""
+    size = sum(len(json.dumps(c[2], ensure_ascii=False, default=str)) for c in calls)
+    return calls if size <= MAX_REMEMBERED_RESULT else ()
 
 
 def _upload_message(sheet: ShipmentSheet, message: str) -> str:

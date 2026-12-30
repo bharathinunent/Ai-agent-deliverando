@@ -22,7 +22,7 @@ from app.services.deliverando_api import (
     EndpointName,
 )
 from app.services.shipment_database import DatabaseError, ShipmentDatabase
-from app.tools.shipment_tools import ShipmentIdInput
+from app.tools.shipment_tools import ShipmentIdInput, _shown
 
 FAILED_STATUS_ID = 7
 MAX_RANGE_DAYS = 366
@@ -377,14 +377,22 @@ def create_report_tools(reports: ReportTools) -> list[BaseTool]:
         shipment_id: str, runtime: ToolRuntime[AgentRuntimeContext]
     ) -> dict[str, Any]:
         """Get each delivery attempt of one shipment: date, outcome and reason."""
-        return await _answer(reports.delivery_attempts(shipment_id, runtime.context))
+        return _shown(
+            "get_delivery_attempts",
+            await _answer(reports.delivery_attempts(shipment_id, runtime.context)),
+            runtime.context,
+        )
 
     @tool(args_schema=ShipmentIdInput)
     async def get_shipment_trip(
         shipment_id: str, runtime: ToolRuntime[AgentRuntimeContext]
     ) -> dict[str, Any]:
         """Get the trips of one shipment: status, driver, vehicle, times, stop."""
-        return await _answer(reports.trip_info(shipment_id, runtime.context))
+        return _shown(
+            "get_shipment_trip",
+            await _answer(reports.trip_info(shipment_id, runtime.context)),
+            runtime.context,
+        )
 
     return [
         get_shipment_status_counts,

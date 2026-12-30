@@ -138,14 +138,11 @@ def prepare_then(*after: AIMessage) -> Iterator[AIMessage]:
 async def test_confirm_button_sends_the_change_without_asking_the_model() -> None:
     fake = FakeDeliverando()
     api = await open_api(fake)
-    # The model is not asked to call confirm_shipment_action: its next
-    # message is the final report, written after the update has been sent.
-    model = ToolCallingFakeModel(
-        messages=prepare_then(AIMessage(content="Shipment 734407 is now Delivered."))
-    )
+    # The model has nothing left to say: asking it once more would fail.
+    model = ToolCallingFakeModel(messages=prepare_then())
     try:
         agent = ShipmentAgent(make_settings(), api, model=model)
-        await collect(agent.stream("Mark 734407 delivered", "conv-1", "secret"))
+        await collect(agent.stream("Mark 734407 delivered, it was handed over", "conv-1", "secret"))
         assert agent.awaits_confirmation("conv-1", "secret")
         events = await collect(
             agent.stream("Yes, confirm", "conv-1", "secret", choice="confirm")
@@ -156,7 +153,7 @@ async def test_confirm_button_sends_the_change_without_asking_the_model() -> Non
     assert steps(events) == [
         "updating_status",
         "preparing_answer",
-        ("reply", "Shipment 734407 is now Delivered."),
+        ("reply", "Done. Shipment 734407 is now Delivered."),
     ]
     assert fake.paths().count("/status-update") == 1
     assert not agent.awaits_confirmation("conv-1", "secret")
@@ -172,13 +169,12 @@ async def test_confirm_button_is_sent_once_even_if_pressed_twice() -> None:
     api = await open_api(fake)
     model = ToolCallingFakeModel(
         messages=prepare_then(
-            AIMessage(content="Done."),
             AIMessage(content="There is nothing waiting for confirmation."),
         )
     )
     try:
         agent = ShipmentAgent(make_settings(), api, model=model)
-        await collect(agent.stream("Mark 734407 delivered", "conv-1", "secret"))
+        await collect(agent.stream("Mark 734407 delivered, it was handed over", "conv-1", "secret"))
         await collect(agent.stream("Yes", "conv-1", "secret", choice="confirm"))
         second = await collect(agent.stream("Yes", "conv-1", "secret", choice="confirm"))
     finally:
@@ -204,7 +200,7 @@ async def test_confirm_button_only_confirms_the_summary_just_shown() -> None:
     )
     try:
         agent = ShipmentAgent(make_settings(), api, model=model)
-        await collect(agent.stream("Mark 734407 delivered", "conv-1", "secret"))
+        await collect(agent.stream("Mark 734407 delivered, it was handed over", "conv-1", "secret"))
         await collect(agent.stream("what is its status now?", "conv-1", "secret"))
         await collect(agent.stream("Yes", "conv-1", "secret", choice="confirm"))
     finally:
@@ -225,21 +221,22 @@ async def test_cancel_button_drops_the_prepared_change() -> None:
         confirmation_id = prepared[0]
         # Even if the model tried to confirm after a Cancel, nothing is sent.
         yield tool_call("confirm_shipment_action", {"confirmation_id": confirmation_id}, "c1")
-        yield AIMessage(content="Cancelled; nothing was changed.")
+        yield AIMessage(content="There is nothing to confirm.")
 
     try:
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        await collect(agent.stream("Mark 734407 delivered", "conv-1", "secret"))
+        await collect(agent.stream("Mark 734407 delivered, it was handed over", "conv-1", "secret"))
         prepared.extend(agent._pending_actions._actions)
         events = await collect(
             agent.stream("No, cancel", "conv-1", "secret", choice="cancel")
         )
+        await collect(agent.stream("do it after all", "conv-1", "secret"))
     finally:
         await api.close()
 
-    assert steps(events)[-1] == ("reply", "Cancelled; nothing was changed.")
+    assert steps(events) == [("reply", "Cancelled. Nothing was changed.")]
     assert "/status-update" not in fake.paths()
     assert agent._pending_actions._actions == {}
 

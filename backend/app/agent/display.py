@@ -9,7 +9,9 @@ text short. Every block has a `kind`:
 - `shipments`: a list, as a table (columns, rows, total);
 - `history`: status changes of one shipment, as a timeline (events);
 - `review`: a prepared change to confirm (action, fields, rows, problems);
-- `result`: what a confirmed change did (action, fields, rows, problems).
+- `result`: what a confirmed change did (action, fields, rows, problems);
+- `page`: only a link to the web app page with more (page, shipment number),
+  for answers given as text.
 
 Field keys are fixed names the web app translates (`customerOrder`, `zone`...).
 """
@@ -147,6 +149,11 @@ def history_block(data: dict[str, Any]) -> Block:
             "events": events}
 
 
+def page_block(page: str, shipment_id: Any = None) -> Block:
+    """A link to a web app page: shipment, trips, drivers or uploads."""
+    return {"kind": "page", "page": page, "shipment_id": _scalar(shipment_id)}
+
+
 def read_block(tool_name: str, result: dict[str, Any]) -> Block | None:
     """The block for a read tool's successful result, if it has one."""
     data = result.get("data") if result.get("ok") else None
@@ -158,6 +165,8 @@ def read_block(tool_name: str, result: dict[str, Any]) -> Block | None:
         return shipments_block(data)
     if tool_name == "get_shipment_tracking_history":
         return history_block(data)
+    if tool_name in {"get_delivery_attempts", "get_shipment_trip", "get_shipment_records"}:
+        return page_block("shipment", data.get("shipmentId"))
     return None
 
 
@@ -226,6 +235,16 @@ class _Entry:
     created_at: float = field(default_factory=time.monotonic)
 
 
+def _links_to(block: Block, page: Block) -> bool:
+    """Whether `block` already leads to the page that `page` links to."""
+    if block["kind"] == "page":
+        return block == page
+    return (
+        block["kind"] in {"shipment", "history"} and page["page"] == "shipment"
+        and str(block.get("shipment_id")) == str(page["shipment_id"])
+    )
+
+
 class DisplayStore:
     """In-memory, the latest turn's blocks per conversation thread."""
 
@@ -241,6 +260,11 @@ class DisplayStore:
         if block["kind"] == "review":
             # Prepared again in the same turn: only the latest version counts.
             entry.blocks = [b for b in entry.blocks if b["kind"] != "review"]
+        # A card of the same shipment has the link already.
+        if block["kind"] == "page" and any(_links_to(b, block) for b in entry.blocks):
+            return
+        entry.blocks = [
+            b for b in entry.blocks if b["kind"] != "page" or not _links_to(block, b)]
         entry.blocks.append(block)
         del entry.blocks[:-MAX_BLOCKS_PER_ANSWER]
 

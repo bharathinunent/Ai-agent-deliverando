@@ -22,6 +22,7 @@ in a later message (see `app.agent.pending_actions`).
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
@@ -74,8 +75,10 @@ from app.tools.shipment_tools import ShipmentIdInput, _default_list_body
 STATUS_UPDATE = "update_shipment_status"
 SHIPMENT_CREATE = "create_shipment"
 BULK_CREATE = "create_shipments_from_upload"
-# Shipments sent to Deliverando at once when creating from a file.
+# Shipments saved in Deliverando at once when creating from a file.
 BULK_CONCURRENCY = 4
+# Reads at once meanwhile: address checks, and look-ups of the new numbers.
+BULK_READ_CONCURRENCY = 8
 _MAX_LISTED_PROBLEMS = 30
 _MAX_PREVIEW_SHIPMENTS = 10
 _MAX_REPORTED_RESULTS = 50
@@ -83,6 +86,8 @@ _MAX_REPORTED_RESULTS = 50
 # Status 11 is hidden from every status picker in the web app.
 HIDDEN_STATUS_IDS = {11}
 FAILED_STATUS_ID = 7
+# How the names of statuses that can carry a reason start, in both languages.
+_REASON_WORDS = ("fail", "fall", "cancel", "anul")
 CUSTOM_PACKAGE_TYPE_ID = 5
 CUSTOM_PACKAGE_LABEL = "Custom"
 # The web page's "Total Shipment Weight" picker (shipment.component.ts
@@ -1068,6 +1073,53 @@ class ShipmentActionTools:
 
     # -- status change ------------------------------------------------------ #
 
+    async def plain_status(self, wanted: str, token: str) -> dict[str, Any] | None:
+        """The one status `wanted` names, and says nothing else besides.
+
+        Stricter than `_match`, which finds a name inside a longer text: here
+        extra words ("delivered to the neighbour") mean no match. For a failure
+        or cancellation the caller asks the reason, see `reason_field`.
+        """
+        text = _plain(wanted)
+        if not text or text.isdigit():
+            return None
+        statuses = await self._catalog(EndpointName.UPDATE_STATUS_OPTIONS, token)
+        named = [
+            (status, [_plain(str(status[k])) for k in ("enUS", "esCL", "code")
+                      if status.get(k) is not None])
+            for status in statuses
+            if status.get("id") is not None and status["id"] not in HIDDEN_STATUS_IDS
+        ]
+        found = [item for item in named if text in item[1]] or [
+            item for item in named if any(f" {text} " in f" {n} " for n in item[1])
+        ]
+        if len(found) != 1:
+            return None
+        return found[0][0]
+
+    @staticmethod
+    def reason_field(status: dict[str, Any]) -> str | None:
+        """The list its reason is picked from, if the status can carry one."""
+        if status["id"] == FAILED_STATUS_ID:
+            return "failed_reason"
+        names = _plain(f"{status.get('enUS') or ''} {status.get('esCL') or ''}")
+        if any(word.startswith(_REASON_WORDS) for word in names.split()):
+            return "cancel_reason"
+        return None
+
+    async def plain_reason(self, wanted: str, field: str, token: str) -> str | None:
+        """The code of the one reason `wanted` names exactly."""
+        endpoint = (EndpointName.FAILED_CODES if field == "failed_reason"
+                    else EndpointName.CANCEL_CODES)
+        text = _plain(wanted)
+        codes = {
+            str(code["reasonCode"])
+            for code in await self._catalog(endpoint, token)
+            if code.get("reasonCode")
+            and text in (_plain(str(code["reasonCode"])), _plain(code.get("description") or ""))
+        }
+        return codes.pop() if text and len(codes) == 1 else None
+
     async def prepare_status_update(
         self, request: StatusUpdateInput, context: AgentRuntimeContext
     ) -> dict[str, Any]:
@@ -1645,21 +1697,41 @@ class ShipmentActionTools:
     async def _send_shipments(
         self, payload: dict[str, Any], token: str
     ) -> dict[str, Any]:
-        limit = asyncio.Semaphore(BULK_CONCURRENCY)
+        """Addresses are checked ahead of the saves, so a save never waits for
+        one while others are ready; the new numbers are looked up at the end.
+        """
+        saving = asyncio.Semaphore(BULK_CONCURRENCY)
+        reading = asyncio.Semaphore(BULK_READ_CONCURRENCY)
         total = len(payload["rows"])
         finished = 0
         report_progress("creating_shipments", 0, total)
+        checks: dict[tuple[str, Any], asyncio.Task[dict[str, Any]]] = {}
+
+        async def limited(address: str, zone_id: Any) -> dict[str, Any]:
+            async with reading:
+                return await self._geocode(address, zone_id, token)
+
+        async def geocode(address: str, zone_id: Any) -> dict[str, Any]:
+            # Rows often share an address, e.g. where they are picked up.
+            key = (address, zone_id)
+            if key not in checks:
+                checks[key] = asyncio.create_task(limited(address, zone_id))
+            return await checks[key]
 
         async def send(item: dict[str, Any]) -> dict[str, Any]:
             nonlocal finished
             order = item["payload"]["customerOrder"]
-            async with limit:
-                try:
-                    result = await self._send_shipment(item, token)
-                except DeliverandoRejectedError as exc:
-                    result = _fail(f"Deliverando refused it: {exc}")
-                except DeliverandoAPIError as exc:
-                    result = _fail(f"{exc} The outcome is unknown; check before retrying.")
+            try:
+                checked = await self._check_addresses(item, geocode)
+                if "ok" in checked:
+                    result = checked
+                else:
+                    async with saving:
+                        result = await self._save_shipment(checked, token)
+            except DeliverandoRejectedError as exc:
+                result = _fail(f"Deliverando refused it: {exc}")
+            except DeliverandoAPIError as exc:
+                result = _fail(f"{exc} The outcome is unknown; check before retrying.")
             finished += 1
             report_progress("creating_shipments", finished, total)
             if result.get("ok"):
@@ -1672,6 +1744,7 @@ class ShipmentActionTools:
         failed: list[dict[str, Any]] = []
         for result in results:
             (created if result.pop("created") else failed).append(result)
+        await self._add_numbers(created[:_MAX_REPORTED_RESULTS], reading, token)
         data: dict[str, Any] = {
             "file": payload["file"],
             "created": len(created),
@@ -1694,18 +1767,32 @@ class ShipmentActionTools:
     async def _send_shipment(
         self, pending: dict[str, Any], token: str
     ) -> dict[str, Any]:
-        """Geocode as the web page does for the type, then save.
+        checked = await self._check_addresses(
+            pending, lambda address, zone_id: self._geocode(address, zone_id, token)
+        )
+        if "ok" in checked:
+            return checked
+        result = await self._save_shipment(checked, token)
+        shipment_id = await self._find_created(result["data"]["customerOrder"], token)
+        if shipment_id is not None:
+            result["data"]["shipmentId"] = shipment_id
+        return result
 
-        The shipment is activated when every address that needed geocoding
-        was fully verified (the page's handleShipmentGeocodeResults).
+    async def _check_addresses(
+        self,
+        pending: dict[str, Any],
+        geocode: Callable[[str, Any], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Geocode as the web page does for the type.
+
+        Returns the shipment to save, or a `_fail`. The shipment is activated
+        when every address that needed geocoding was fully verified (the
+        page's handleShipmentGeocodeResults).
         """
         payload = dict(pending["payload"])
-        payload["createdDate"] = _gmt_now()
         destination_ok = payload.get("geocodingId") is not None
         if pending.get("geocodeDestination"):
-            result = await self._geocode(
-                payload["address"], payload["stateZoneId"], token
-            )
+            result = await geocode(payload["address"], payload["stateZoneId"])
             if result.get("status") == GEOCODE_PARTIAL:
                 return _fail(
                     "Deliverando could only partly verify the delivery address, so the "
@@ -1718,9 +1805,7 @@ class ShipmentActionTools:
         origin_ok = True
         if payload.get("originSender"):
             origin = dict(payload["originSender"])
-            result = await self._geocode(
-                origin["originAddress"], origin["originZoneId"], token
-            )
+            result = await geocode(origin["originAddress"], origin["originZoneId"])
             if result.get("status") == GEOCODE_PARTIAL:
                 return _fail(
                     "Deliverando could only partly verify the pick-up address, so the "
@@ -1730,18 +1815,53 @@ class ShipmentActionTools:
             origin_ok = result.get("status") == GEOCODE_OK
             origin["originGeocodingId"] = result.get("geocodingId") if origin_ok else None
             payload["originSender"] = origin
-        if destination_ok and origin_ok:
+        return {"payload": payload, "activate": destination_ok and origin_ok}
+
+    async def _save_shipment(
+        self, checked: dict[str, Any], token: str
+    ) -> dict[str, Any]:
+        payload = checked["payload"]
+        payload["createdDate"] = _gmt_now()
+        if checked["activate"]:
             payload["activationDate"] = _gmt_now()
         await self._api.write(EndpointName.SHIPMENT_CREATE, token, json=payload)
-
-        data: dict[str, Any] = {
+        return {"ok": True, "data": {
             "customerOrder": payload["customerOrder"],
             "activated": payload["activationDate"] != "",
-        }
-        shipment_id = await self._find_created(payload["customerOrder"], token)
-        if shipment_id is not None:
-            data["shipmentId"] = shipment_id
-        return {"ok": True, "data": data}
+        }}
+
+    async def _add_numbers(
+        self, created: list[dict[str, Any]], reading: asyncio.Semaphore, token: str
+    ) -> None:
+        """Best effort: the new shipments' numbers, from one list of the newest.
+
+        Any not in it (others were creating shipments too) is looked up alone.
+        """
+        numbers: dict[str, Any] = {}
+        if len(created) > 1:
+            body = _default_list_body()
+            body.update({"maxResults": 2 * len(created), "isSort": True,
+                         "sortOrder": -1, "sortColumn": "shipmentId"})
+            try:
+                result = await self._api.search(EndpointName.SHIPMENT_LIST, token, body)
+            except DeliverandoAPIError:
+                result = None
+            data = result.data if result is not None else None
+            shipments = data.get("shipments") if isinstance(data, dict) else None
+            for shipment in shipments or []:
+                if isinstance(shipment, dict) and shipment.get("customerOrder"):
+                    # Newest first: an older one with the same order is not it.
+                    numbers.setdefault(shipment["customerOrder"], shipment.get("shipmentId"))
+
+        async def add(entry: dict[str, Any]) -> None:
+            number = numbers.get(entry["customerOrder"])
+            if number is None:
+                async with reading:
+                    number = await self._find_created(entry["customerOrder"], token)
+            if number is not None:
+                entry["shipmentId"] = number
+
+        await asyncio.gather(*(add(entry) for entry in created))
 
     async def _find_created(self, customer_order: str, token: str) -> Any:
         """Best effort: the save endpoint returns no id, so look it up."""
@@ -1946,10 +2066,12 @@ async def shipment_type_options(api: DeliverandoAPIService, token: str) -> Sugge
     return _suggest("shipment_type", names)
 
 
-def create_shipment_action_tools(api: DeliverandoAPIService) -> list[BaseTool]:
+def create_shipment_action_tools(
+    api: DeliverandoAPIService, actions: ShipmentActionTools | None = None
+) -> list[BaseTool]:
     """Write tools for the configured write endpoints; none if none configured."""
     settings = api.settings
-    actions = ShipmentActionTools(api)
+    actions = actions or ShipmentActionTools(api)
     tools: list[BaseTool] = []
 
     @tool(args_schema=StatusUpdateInput)

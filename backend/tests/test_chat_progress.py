@@ -95,8 +95,8 @@ async def test_bulk_upload_reports_validation_then_creation_row_by_row() -> None
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        prepared = await collect(agent.stream("", "conv-1", "secret", sheet=sheet))
-        created = await collect(agent.stream("yes", "conv-1", "secret"))
+        prepared = await collect(agent.stream("create these", "conv-1", "secret", sheet=sheet))
+        created = await collect(agent.stream("yes, that is right", "conv-1", "secret"))
     finally:
         await api.close()
 
@@ -138,8 +138,8 @@ async def test_a_confirmed_status_change_reports_updating() -> None:
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        await collect(agent.stream("Mark 734407 delivered", "conv-1", "secret"))
-        confirmed = await collect(agent.stream("yes", "conv-1", "secret"))
+        await collect(agent.stream("Mark 734407 delivered, it was handed over", "conv-1", "secret"))
+        confirmed = await collect(agent.stream("yes, that is right", "conv-1", "secret"))
     finally:
         await api.close()
 

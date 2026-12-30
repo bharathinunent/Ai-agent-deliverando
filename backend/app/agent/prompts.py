@@ -40,12 +40,28 @@ shipments with status delivered by driver, date_field delivery; "compare with
 last month by shipper" is this_month by shipper with compare_previous. To list
 the shipments themselves ("which are overdue in Providencia") use
 find_shipments; only its list is shown to the user, as a table.
-If no tool or filter covers what was asked, say it is not available and offer
+"Delivered at the first attempt" is first_attempt_percent, or shipments with
+status delivered by attempts for the numbers.
+{records}If no tool or filter covers what was asked, say it is not available and offer
 the closest you can answer; never guess or answer a different question silently.
 For relative dates pass period; never work the dates out yourself. The results
 of the other report tools are NOT shown under your reply, so give the figures in your
 text, one short line each, and state the dates covered. They cover only the
 user's own shippers. Do not add up or estimate figures the tool did not return.
+"""
+
+_RECORD_RULES = """\
+For who received a shipment, its delivery photos, its package scans or what was
+edited (old address, rescheduled dates) use get_shipment_records. For trips
+(how many, stops, distance, cost) use get_trip_report. For driver scores,
+expiring licences or vehicle papers, failed notifications and refused rows of
+file uploads use get_operations_report. If one says the user's role has no
+access, say so and do not look for the figure elsewhere.
+"""
+
+_RECORDS_LATER = """\
+For who received a shipment, photos, package scans, edits, trips, driver scores,
+expiring documents, failed notifications or upload errors call open_more_reports.
 """
 
 _READ_ONLY = """\
@@ -171,9 +187,11 @@ only in the user's conversation and returned API data.
 
 def build_system_prompt(
     *, can_update_status: bool, can_create: bool, can_report: bool = False,
-    creation_rules: bool = True,
+    creation_rules: bool = True, record_rules: bool = True,
 ) -> str:
-    read_rules = _READ_RULES + ("\n" + _REPORT_RULES if can_report else "")
+    report_rules = _REPORT_RULES.replace(
+        "{records}", _RECORD_RULES if record_rules else _RECORDS_LATER)
+    read_rules = _READ_RULES + ("\n" + report_rules if can_report else "")
     if not (can_update_status or can_create):
         return _INTRO + "\n" + read_rules + "\n" + _READ_ONLY + "\n" + _CLOSING
     abilities = " and ".join(

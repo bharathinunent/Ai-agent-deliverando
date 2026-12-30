@@ -20,6 +20,7 @@ from app.agent.context import AgentRuntimeContext
 from app.agent.display import shipments_block
 from app.services.shipment_database import ShipmentDatabase
 from app.tools import report_tools
+from app.tools.operations_tools import DISTANCE_M, HAS_POSITION
 from app.tools.report_tools import (
     FAILED_STATUS_ID,
     MAX_RANGE_DAYS,
@@ -48,29 +49,40 @@ _FINISHED = tuple(_STATUS_IDS[s] for s in (
     "aborted_by_carrier", "rejected_at_pickup", "picked_up_at_store"))
 
 Measure = Literal[
-    "shipments", "packages", "delivered_percent", "delivery_hours", "failed_deliveries"
+    "shipments", "packages", "weight_kg", "delivered_percent", "first_attempt_percent",
+    "delivery_hours", "failed_deliveries",
 ]
 Group = Literal[
     "status", "shipper", "region", "zone", "shipment_type", "driver",
-    "failure_reason", "day", "weekday", "month",
+    "failure_reason", "attempts", "source", "day", "weekday", "month",
 ]
+Source = Literal["api", "file_upload", "manual"]
 _TIME_GROUPS = {"day", "month"}
 
 _VALUES = {
     "shipments": "COUNT(*)",
     "packages": "SUM(s.NUMBER_OF_PACKAGES)",
     "delivered_percent": "ROUND(100 * SUM(s.STATUS = 5) / COUNT(*), 1)",
+    "weight_kg": "ROUND(SUM(s.WEIGHT), 1)",
+    "first_attempt_percent": "ROUND(100 * SUM(s.DELIVERY_ATTEMPTS = 1) / COUNT(*), 1)",
     "delivery_hours": "ROUND(AVG(TIMESTAMPDIFF(MINUTE, s.CREATED_DT, done.UPDATED_DT)) / 60, 1)",
     "failed_deliveries": "COUNT(*)",
 }
 _NOTES = {
     "packages": "Total number of packages.",
     "delivered_percent": "Percent of the shipments whose status is Delivered.",
+    "weight_kg": "Total weight in kg.",
+    "first_attempt_percent": "Percent of the delivered shipments that needed one attempt.",
     "delivery_hours": "Average hours from creating a shipment to marking it Delivered.",
     "failed_deliveries": "Failed delivery attempts, by delivery date.",
 }
 OVERDUE_NOTE = "Overdue: the delivery date has passed and the shipment is not finished."
 
+# How the shipment was entered; "manual" is one by one, in the web app or here.
+_SOURCE = (
+    "CASE WHEN s.is_created_via_api = 1 THEN 'api' "
+    "WHEN s.BATCH_ID > 0 THEN 'file_upload' ELSE 'manual' END"
+)
 # {at} is the date the period applies to, {trip} the trip that counts.
 _GROUPS = {
     "status": ("s.STATUS", "st.en_US"),
@@ -83,6 +95,8 @@ _GROUPS = {
         "CONCAT(u.FIRST_NAME1, ' (', COALESCE(dc.SHORT_NAME, '-'), ') #', t.DRIVER_ID)",
     ),
     "failure_reason": ("f.code", "COALESCE(fc.DESCRIPTION, f.code)"),
+    "attempts": ("s.DELIVERY_ATTEMPTS", "s.DELIVERY_ATTEMPTS"),
+    "source": (_SOURCE, _SOURCE),
     "day": ("DATE({at})", "DATE({at})"),
     "weekday": ("WEEKDAY({at})", "DAYNAME({at})"),
     "month": ("LEFT(DATE({at}), 7)", "LEFT(DATE({at}), 7)"),
@@ -136,6 +150,18 @@ class ShipmentFilters(DateRangeInput):
     ] | None = None
     overdue: bool = Field(
         default=False, description="Only late ones: delivery date passed, not finished."
+    )
+    source: Source | None = Field(default=None, description="How it was created.")
+    min_attempts: int | None = Field(default=None, ge=1, le=20)
+    over_kg: float | None = Field(default=None, ge=0, le=10000)
+    delivered_over_m: int | None = Field(
+        default=None, ge=1, le=1_000_000,
+        description="Delivered more than this many metres from the address; "
+        "500 for 'far away'.",
+    )
+    without_photo: bool = Field(default=False, description="Delivered, no photo.")
+    undelivered_packages: bool = Field(
+        default=False, description="A scanned package is not marked delivered."
     )
 
 
@@ -214,6 +240,12 @@ class AnalysisTools:
         self._reports = reports
         self._database = database
 
+    async def zone_named(self, wanted: str) -> str | None:
+        """The comuna with exactly this name, ignoring case and accents."""
+        rows = await self._database.select("SELECT ID AS id, NAME AS name FROM zones", {})
+        target = _normal(wanted)
+        return next((r["name"] for r in rows if _normal(r["name"] or "") == target), None)
+
     async def _where(
         self, filters: ShipmentFilters, shippers: tuple[int, ...]
     ) -> tuple[list[str], dict[str, Any], set[str]]:
@@ -262,6 +294,29 @@ class AnalysisTools:
             conditions.append("s.DELIVERY_DATE < %(today)s AND s.STATUS NOT IN %(finished)s")
             params["today"] = report_tools._today()
             params["finished"] = _FINISHED
+        if filters.source:
+            conditions.append(f"{_SOURCE} = %(source)s")
+            params["source"] = filters.source
+        if filters.min_attempts:
+            conditions.append("s.DELIVERY_ATTEMPTS >= %(min_attempts)s")
+            params["min_attempts"] = filters.min_attempts
+        if filters.over_kg is not None:
+            conditions.append("s.WEIGHT > %(over_kg)s")
+            params["over_kg"] = filters.over_kg
+        if filters.delivered_over_m:
+            conditions.append(
+                "s.STATUS = 5 AND EXISTS (SELECT 1 FROM shipment_delivery_attempt a "
+                f"WHERE a.SHIPMENT_ID = s.SHIPMENT_ID AND a.STATUS = 5 AND {HAS_POSITION} "
+                f"AND {DISTANCE_M} > %(delivered_over_m)s)")
+            params["delivered_over_m"] = filters.delivered_over_m
+        if filters.without_photo:
+            conditions.append(
+                "s.STATUS = 5 AND NOT EXISTS (SELECT 1 FROM delivery_images i "
+                "WHERE i.SHIPMENT_ID = s.SHIPMENT_ID)")
+        if filters.undelivered_packages:
+            conditions.append(
+                "EXISTS (SELECT 1 FROM packages p WHERE p.shipment_id = s.SHIPMENT_ID "
+                "AND p.TRIP_ID = s.TRIP_ID AND p.delivered + 0 = 0)")
         return conditions, params, joins
 
     async def analyze(
@@ -279,6 +334,8 @@ class AnalysisTools:
                 " JOIN shipment_delivery_attempt done ON done.SHIPMENT_ID = s.SHIPMENT_ID"
                 " AND done.STATUS = 5 AND s.STATUS = 5 AND done.UPDATED_DT >= s.CREATED_DT"
             )
+        if request.measure == "first_attempt_percent":
+            conditions.append("s.STATUS = 5")
         conditions += [f"{at} >= %(start)s", f"{at} < %(end)s"]
         value = _VALUES[request.measure]
 
@@ -320,7 +377,7 @@ class AnalysisTools:
                 queries.append(run(request.group_by, *before, 1000))
         results = await asyncio.gather(*queries)
 
-        counted = request.measure not in {"delivered_percent", "delivery_hours"}
+        counted = request.measure in {"shipments", "packages", "failed_deliveries"}
         empty = 0 if counted else None
 
         def number(row: dict[str, Any]) -> Any:

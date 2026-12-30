@@ -368,7 +368,7 @@ async def test_agent_reply_carries_buttons_until_the_value_is_settled() -> None:
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        await agent.invoke("Change the status of 734407", "conv-1", "secret")
+        await agent.invoke("The status of 734407 is wrong, change it", "conv-1", "secret")
         offered = agent.suggestions_for("conv-1", "secret")
         other_user = agent.suggestions_for("conv-1", "someone-else")
         await agent.invoke("make it lost", "conv-1", "secret")
@@ -471,7 +471,7 @@ async def test_create_request_offers_shipment_types_as_buttons() -> None:
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        events = [e async for e in agent.stream("create a shipment", "conv-1", "secret")]
+        events = [e async for e in agent.stream("create a shipment for Ana", "conv-1", "secret")]
         offered = agent.suggestions_for("conv-1", "secret")
         state = await agent._graph.aget_state(
             {"configurable": {"thread_id": _thread_id("conv-1", "secret")}}

@@ -10,6 +10,7 @@ words, so they go to the model as before. Nothing here can change data.
 """
 
 from dataclasses import dataclass
+from datetime import date
 import re
 from typing import Any, Literal
 
@@ -17,7 +18,7 @@ from app.agent.context import AgentRuntimeContext
 from app.agent.intents import _words
 from app.agent.progress import TOOL_STEPS, Step
 from app.tools.report_tools import DateRangeInput, ReportTools, StatusCountsInput, _answer
-from app.tools.shipment_tools import ShipmentTools, _shown
+from app.tools.shipment_tools import ShipmentListInput, ShipmentTools, _shown
 
 Language = Literal["en", "es"]
 
@@ -75,6 +76,14 @@ _WHY = {"why", "reason", "reasons", "motivo", "motivos", "razon", "razones"}
 _LATEST = {"latest", "recent", "newest", "last", "ultimos", "recientes"}
 
 
+# What the web app's date picker sends (its DATES_MESSAGE), in both languages.
+_DAY = r"(\d{4}-\d{2}-\d{2})"
+_CREATED_BETWEEN: tuple[tuple[Language, re.Pattern[str]], ...] = (
+    ("en", re.compile(rf"Show the shipments created from {_DAY} to {_DAY}")),
+    ("es", re.compile(rf"Muestra los envíos creados desde el {_DAY} hasta el {_DAY}")),
+)
+
+
 @dataclass(frozen=True)
 class QuickQuestion:
     tool: str
@@ -89,10 +98,29 @@ class QuickQuestion:
 
 def recognise(message: str, *, reports_enabled: bool) -> QuickQuestion | None:
     """The plain question in `message`, or None to leave it to the model."""
-    question = _recognise(_words(message))
+    question = _created_between(message) or _recognise(_words(message))
     if question is not None and question.tool in _REPORT_TOOLS and not reports_enabled:
         return None
     return question
+
+
+def _created_between(message: str) -> QuickQuestion | None:
+    for language, pattern in _CREATED_BETWEEN:
+        found = pattern.fullmatch(message.strip())
+        if found is None:
+            continue
+        try:
+            start, end = (date.fromisoformat(day) for day in found.groups())
+        except ValueError:
+            return None
+        if start > end:
+            return None
+        return QuickQuestion(
+            "get_shipment_list",
+            {"created_from": start.isoformat(), "created_to": end.isoformat()},
+            language,
+        )
+    return None
 
 
 def _recognise(words: list[str]) -> QuickQuestion | None:
@@ -188,6 +216,10 @@ class QuickAnswers:
         args = question.args
         if question.tool == "get_latest_shipments":
             result = await self._shipments.get_latest_shipments(args["limit"], context)
+        elif question.tool == "get_shipment_list":
+            result = await self._shipments.get_shipment_list(
+                ShipmentListInput(**args), context
+            )
         elif question.tool in _REPORT_TOOLS:
             assert self._reports is not None  # recognise() checked it
             if question.tool == "get_shipment_status_counts":
@@ -210,17 +242,22 @@ def word(question: QuickQuestion, result: dict[str, Any]) -> str:
     es = question.language == "es"
     number = question.args.get("shipment_id")
     if not result.get("ok"):
-        if number and str(result.get("error", "")).endswith("was not found."):
-            return (
-                f"No se encontró el envío {number}. Revisa el número, por favor." if es
-                else f"Shipment {number} was not found. Please double-check the number."
-            )
-        return (
-            "No se pudo obtener la información en este momento. Inténtalo de nuevo." if es
-            else "The information could not be retrieved right now. Please try again."
-        )
+        return unread_text(number, result, es)
     data = result["data"]
     return _WORDING[question.tool](question, data, es)
+
+
+def unread_text(number: str | None, result: dict[str, Any], es: bool) -> str:
+    """What to say when a tool could not read what was asked."""
+    if number and str(result.get("error", "")).endswith("was not found."):
+        return (
+            f"No se encontró el envío {number}. Revisa el número, por favor." if es
+            else f"Shipment {number} was not found. Please double-check the number."
+        )
+    return (
+        "No se pudo obtener la información en este momento. Inténtalo de nuevo." if es
+        else "The information could not be retrieved right now. Please try again."
+    )
 
 
 def _status_name(item: dict[str, Any], es: bool) -> str:
@@ -256,6 +293,20 @@ def _latest_text(question: QuickQuestion, data: dict[str, Any], es: bool) -> str
     if not count:
         return "No se encontraron envíos." if es else "No matching shipments were found."
     return f"Últimos {count} envíos:" if es else f"The latest {count} shipments:"
+
+
+def _created_between_text(question: QuickQuestion, data: dict[str, Any], es: bool) -> str:
+    dates = _dates(
+        {"from": question.args["created_from"], "to": question.args["created_to"]}, es
+    )
+    total, returned = data["totalCount"], data["returned"]
+    if not returned:
+        return f"No hay envíos creados {dates}." if es else (
+            f"No shipments were created {dates}.")
+    text = f"{total} envíos creados {dates}" if es else f"{total} shipments created {dates}"
+    if isinstance(total, int) and total > returned:
+        text += f"; aquí se muestran {returned}" if es else f"; showing {returned}"
+    return text + ":"
 
 
 def _attempts_text(question: QuickQuestion, data: dict[str, Any], es: bool) -> str:
@@ -354,6 +405,7 @@ _WORDING = {
     "get_shipment_details": _status_text,
     "get_shipment_tracking_history": _history_text,
     "get_latest_shipments": _latest_text,
+    "get_shipment_list": _created_between_text,
     "get_delivery_attempts": _attempts_text,
     "get_shipment_trip": _trip_text,
     "get_shipment_status_counts": _counts_text,

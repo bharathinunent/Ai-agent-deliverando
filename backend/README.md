@@ -97,7 +97,40 @@ other questions without giving the model SQL. It picks from fixed choices:
 - filters: dates (at most 366 days), status, shipper, region, zone, driver,
   shipment type, overdue (delivery date passed and not finished).
 
+Also by number of attempts and by source (API, file upload, manual), total
+weight, first-attempt success, and the filters weight, attempts, source,
+delivered far from the address, delivered without a photo, and packages scanned
+but not delivered.
+
 To support a new question, add a measure, group or filter to the tables there.
+
+### Records the API does not return
+
+`app/tools/operations_tools.py` adds three tools, limited to the user's shippers
+like the other reports:
+
+| Tool | Answers | Privilege needed |
+| --- | --- | --- |
+| `get_shipment_records` | Who received a shipment, photos, distance from the address; package scans; edits with old and new values | |
+| `get_trip_report` | Trips: number, stops, distance, cost; by trip, driver, day, month, status, vehicle type | `view_tripsList` |
+| `get_operations_report` | Driver scores; expiring licences and vehicle papers | `view_driverList` |
+| | Rows refused in web app file uploads | `view_batch` |
+| | Emails about shipments that could not be sent | |
+
+- The privilege is the one of the web app page that shows the same data. It is
+  read from the role of the token's user, and reused for 2 minutes. Without it
+  the report is refused.
+- Trip cost and distance leave out trips that also carry other companies'
+  shipments, and say how many.
+- Distance from the address is computed from the driver's position, since
+  `DISTANCE_TO_DELIVERY` has been 0 since 2022. Offline deliveries have none.
+- These tools are sent to the model only when a message hints at them
+  (`app/agent/request_size.py`); otherwise it can open them with
+  `open_more_reports`, which costs one more step.
+- The database user also needs `SELECT` on `packages`, `delivery_images`,
+  `shipments_rev`, `trips`, `trip_details`, `vehicle_driver`, `vehicle_details`,
+  `notification_event`, `notification_event_log`, `shipment_batch`, `batch`,
+  `role_page_privileges_2` and `page_privilege`.
 
 The rules for creating shipments are most of a model request, so they are sent
 only once a conversation needs them (`app/agent/request_size.py`).
@@ -107,10 +140,21 @@ only once a conversation needs them (`app/agent/request_size.py`).
 Common questions are answered without the language model
 (`app/agent/quick_answers.py`), in English or Spanish: the status, details,
 history, delivery attempts or trip of a shipment number, shipment counts and
-failure reasons for a period, and the latest shipments. Every word has to be
+failure reasons for a period, the latest shipments, and what the chat's date
+picker sends. Every word has to be
 recognised; any other message goes to the model. Database and API connections
 are kept open between questions, and a user's shipper list is reused by the
 reports for 2 minutes.
+
+`app/agent/quick_reports.py` does the same for "compare this month with last
+month", rankings ("which zone has the most failed deliveries", "best driver"),
+lists by status and comuna ("overdue shipments in Providencia"), "why is
+734407 late?" and the status of up to 5 shipments. The whole sentence has to
+match a pattern.
+
+Questions that do use the model are limited by the provider's quota as well as
+its speed: a report question sends about 7,000 tokens, so on a Groq plan with
+8,000 tokens per minute a second one waits for the quota to refill.
 
 ### Write actions (optional)
 
@@ -159,12 +203,27 @@ are kept in memory, so a restart discards them.
 - The chat's Confirm button sends `"choice": "confirm"` with the message
   (`/api/chat` and `/api/chat/stream`). The backend then runs
   `confirm_shipment_action` at once for the action prepared in the previous
-  reply, skipping the model call that would only decide that "yes" means
-  yes; the model is asked once, to report the result. All the usual checks
+  reply and words the result in code, without the model; only a change that
+  failed is explained by the model. All the usual checks
   still apply (same conversation, later message, action not expired, sent
   only once). If there is nothing to confirm, the message goes to the model
   as usual. `"choice": "cancel"` drops the prepared action, so it can no
   longer be confirmed.
+
+- Plain changes are prepared without the model (`app/agent/quick_actions.py`):
+  "change the status of 734407 to Delivered" (English or Spanish), the status
+  picked after "which status?", what the chat's "Create shipment" form sends,
+  and a bare "create a shipment". A typed "yes" or "cancel" right after the
+  summary counts as the button. The same checks and the same confirmation
+  apply. Anything not fully understood, invalid values and
+  refused changes go to the model.
+- For a failed or cancelled status the reason is asked first, with the valid
+  reasons as buttons; "no reason" skips it, and a reason in the user's own
+  words goes to the model. A file uploaded without a message is checked
+  without the model too, unless none of its rows is ready.
+- The form is read by its labels, which must match the web app's translations;
+  `tests/test_quick_actions.py` compares them. A label that does not match
+  only makes that request slower: the model reads it.
 
 ### Shipment types
 
@@ -203,8 +262,10 @@ of shipments, one per row:
   lists the ready rows and, for each other row, why it cannot be created.
   Values the user then gives in the chat fill empty cells (or, when asked,
   replace the file's values), so a one-row file works as a pre-filled form.
-- One confirmation creates all ready rows, four at a time, and the answer
-  reports each created shipment number and each failed row with its reason.
+- One confirmation creates all ready rows and the answer reports each created
+  shipment number and each failed row with its reason. Four are saved at a
+  time; addresses are checked ahead of the saves (eight at a time, a repeated
+  address once), and the new numbers are read with one list request.
 - `GET /api/chat/shipment-template` downloads a blank template with an
   Instructions sheet. Headers are matched in English or Spanish, ignoring case
   and accents (e.g. `Comuna`, `Teléfono`, `N° Orden`), so other exports usually
@@ -323,7 +384,11 @@ returned. Each block has a `kind`:
 - `history`: the status changes as a timeline (`events`);
 - `review`: a prepared change to confirm (`action`, `fields`, and for a file
   `rows` and `problems`);
-- `result`: what a confirmed change did (`ok`, `fields`, `rows`, `problems`).
+- `result`: what a confirmed change did (`ok`, `fields`, `rows`, `problems`);
+- `page`: a link to the web app page with more, for answers given as text
+  (`page`: `shipment`, `trips`, `drivers` or `uploads`; `shipment_id`). It is
+  left out when a card of the same shipment is shown, which has the link too.
+  A web app older than this kind cannot show it, so deploy the web app first.
 
 Field keys are fixed names (`customerOrder`, `zone`, `newStatus`...) that the
 web app translates. Since the data is shown, the model is told to keep its

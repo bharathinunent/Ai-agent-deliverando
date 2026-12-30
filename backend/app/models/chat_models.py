@@ -57,7 +57,8 @@ class DisplayBlockModel(BaseModel):
     See `app.agent.display` for the kinds and what each carries.
     """
 
-    kind: Literal["shipment", "shipments", "history", "review", "result"]
+    kind: Literal["shipment", "shipments", "history", "review", "result", "page"]
+    page: Literal["shipment", "trips", "drivers", "uploads"] | None = None
     action: str | None = None
     ok: bool | None = None
     shipment_id: Scalar = None

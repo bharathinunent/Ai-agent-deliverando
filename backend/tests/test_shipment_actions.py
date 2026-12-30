@@ -472,11 +472,11 @@ async def test_agent_cannot_prepare_and_confirm_in_one_reply() -> None:
         agent = ShipmentAgent(
             make_settings(), api, model=ToolCallingFakeModel(messages=replies())
         )
-        first = await agent.invoke("Mark 734407 delivered", "conv-1", "secret")
+        first = await agent.invoke("Mark 734407 delivered, it was handed over", "conv-1", "secret")
         assert "/status-update" not in fake.paths()
         assert agent.awaits_confirmation("conv-1", "secret")
         assert not agent.awaits_confirmation("conv-1", "other-user")
-        second = await agent.invoke("yes", "conv-1", "secret")
+        second = await agent.invoke("yes, that is right", "conv-1", "secret")
         assert not agent.awaits_confirmation("conv-1", "secret")
     finally:
         await api.close()
